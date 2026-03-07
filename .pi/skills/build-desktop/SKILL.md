@@ -1,6 +1,9 @@
-# Build Desktop App
+---
+name: build-desktop
+description: Build and install the T3 Code Electron desktop app from source. Use when building distributables (DMG, AppImage, NSIS) or running desktop dev mode.
+---
 
-Build and install the T3 Code Electron desktop app from source.
+# Build Desktop App
 
 ## Dev mode
 
