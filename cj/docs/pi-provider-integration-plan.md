@@ -1,204 +1,310 @@
 # Pi Provider Integration Plan
 
+## Goal
+
+Optimize for **fastest MVP** while avoiding obvious architectural debt.
+
+Constraints from interview:
+- Phase 1 must include **chat + tool execution + model selection**
+- **Session resume is required in Phase 1**
+- **Approval flow deferred** from MVP
+- Prefer a **lean Pi adapter/client**, not a full Codex manager clone up front
+
 ## Summary
 
-Add Pi as a second provider in T3 Code, alongside Codex. Pi runs as a subprocess (`pi --mode rpc`) matching the existing Codex integration pattern. Phased delivery: MVP first (streaming, tools, model selection), then approval bridging, then Pi-specific features.
+Add Pi as a second provider in T3 Code alongside Codex. Pi runs as a subprocess via `pi --mode rpc`. Ship the thinnest provider integration that supports:
+- creating Pi-backed threads
+- sending prompts
+- streaming assistant + tool events
+- selecting models
+- resuming Pi sessions in Phase 1
 
-## Phases
+Do **not** start by cloning `CodexAppServerManager`. Build a small Pi-specific process client inside the Pi adapter path. Extract shared subprocess abstractions later only if duplication becomes real.
 
-### Phase 1: MVP — Streaming Sessions
-**Goal:** Users can create Pi-backed threads, send messages, and see streaming responses with tool execution.
+## Design Principles
 
-#### contracts package
-- Add `"pi"` to `ProviderKind` union (`Schema.Literal("codex")` → `Schema.Literals(["codex", "pi"])`)
-- Add `PiProviderStartOptions` to `ProviderStartOptions` (binaryPath field)
+1. **Fast MVP first**
+2. **Keep provider-specific transport small**
+3. **Match T3 canonical runtime events cleanly**
+4. **Do not fake semantics**
+   - file reads are not file changes
+5. **Persist resume data from day one**
+6. **Defer approvals until core loop is solid**
 
-#### server: PiRpcManager
-New file: `apps/server/src/piRpcManager.ts`
-- Mirrors `CodexAppServerManager` structure
-- Manages child processes: `Map<ThreadId, PiSessionContext>`
-- Spawns: `pi --mode rpc --no-session` (or `--session <path>` for resume)
-- stdin: send JSON commands (`prompt`, `abort`, `set_model`, `set_thinking_level`, `get_state`, `get_available_models`)
-- stdout: parse JSON events line-by-line
-- stderr: capture, filter, log (same pattern as Codex)
-- Process lifecycle: handle `exit`, `error` events → emit session state changes
+## Phase 1: MVP
 
-**PiSessionContext:**
-```typescript
+**Goal:** Users can create Pi-backed threads, pick a Pi model, send messages, see streaming responses and tool activity, and resume sessions.
+
+### 1. Contracts and shared model data
+
+Update provider-wide types first.
+
+#### `packages/contracts`
+- Add `"pi"` to `ProviderKind`
+- Add `PiProviderStartOptions` to `ProviderStartOptions`
+  - `binaryPath?: string`
+- Add Pi-specific `ProviderModelOptions` only if Pi needs structured options now
+  - If not required for MVP, keep Pi model config as plain `model` string
+
+#### `packages/contracts/src/model.ts`
+Update all `Record<ProviderKind, ...>` maps:
+- `MODEL_OPTIONS_BY_PROVIDER`
+- `DEFAULT_MODEL_BY_PROVIDER`
+- `MODEL_SLUG_ALIASES_BY_PROVIDER`
+- `REASONING_EFFORT_OPTIONS_BY_PROVIDER`
+- `DEFAULT_REASONING_EFFORT_BY_PROVIDER`
+
+#### `packages/shared/src/model.ts`
+Update helpers that assume Codex-only defaults.
+
+### 2. Server: lean Pi process client
+
+New file:
+- `apps/server/src/provider/pi/PiProcessClient.ts`
+
+Purpose:
+- small helper for Pi subprocess lifecycle
+- not a generic manager abstraction yet
+
+Responsibilities:
+- spawn `pi --mode rpc`
+- optionally pass resume/session args
+- write JSON-RPC-ish commands to stdin
+- parse stdout events line-by-line
+- surface stderr for logs/diagnostics
+- handle process exit/error
+
+Suggested context:
+
+```ts
 interface PiSessionContext {
   session: ProviderSession;
   child: ChildProcessWithoutNullStreams;
   output: readline.Interface;
+  activeTurnId?: TurnId;
   isStreaming: boolean;
-  pendingExtensionUiRequests: Map<string, PendingExtensionUiRequest>;
+  sessionPath?: string;
+  resumeCursor?: unknown;
 }
 ```
 
-**Key behaviors:**
-- `startSession`: spawn Pi, send `get_state` to confirm ready, send `set_model` if model specified
-- `sendTurn`: if `isStreaming`, send with `streamingBehavior: "followUp"`. Otherwise send `prompt`.
-- `interruptTurn`: send `abort`
-- `stopSession`: kill child process tree
+### 3. Server: Pi adapter
 
-#### server: PiAdapter
 New files:
-- `apps/server/src/provider/Services/PiAdapter.ts` (service tag)
-- `apps/server/src/provider/Layers/PiAdapter.ts` (implementation)
+- `apps/server/src/provider/Services/PiAdapter.ts`
+- `apps/server/src/provider/Layers/PiAdapter.ts`
 
-Implements `ProviderAdapterShape<ProviderAdapterError>`:
+Implement `ProviderAdapterShape<ProviderAdapterError>`.
 
-| Method | Implementation |
-|---|---|
-| `startSession` | Spawn Pi process, configure model/thinking |
-| `sendTurn` | `prompt` command to stdin |
-| `interruptTurn` | `abort` command |
-| `respondToRequest` | Stub (Phase 2) |
-| `respondToUserInput` | Stub (Phase 2) |
-| `stopSession` | Kill process |
-| `listSessions` | Return from in-memory map |
-| `hasSession` | Check in-memory map |
-| `readThread` | `get_messages` → translate to ProviderThreadSnapshot |
-| `rollbackThread` | Return error ("not supported") |
-| `stopAll` | Kill all Pi processes |
-| `streamEvents` | Event translation stream |
+Methods:
+- `startSession`
+- `sendTurn`
+- `interruptTurn`
+- `respondToRequest` → return unsupported/deferred error for MVP
+- `respondToUserInput` → return unsupported/deferred error for MVP
+- `stopSession`
+- `listSessions`
+- `hasSession`
+- `readThread`
+- `rollbackThread` → unsupported
+- `stopAll`
+- `streamEvents`
 
-**capabilities:**
-```typescript
+Capabilities:
+
+```ts
 {
-  sessionModelSwitch: "in-session" // Pi supports set_model during session
+  sessionModelSwitch: "in-session"
 }
 ```
 
-#### Event Translation: Pi → T3 ProviderRuntimeEvent
+If Pi model switching is not stable enough, downgrade to `"restart-session"` and document it.
 
-```
-Pi Event                          → T3 ProviderRuntimeEvent
-─────────────────────────────────────────────────────────
-agent_start                       → session.state.changed { state: "running" }
-agent_end                         → session.state.changed { state: "ready" }
-turn_start                        → turn.started {}
-turn_end                          → turn.completed { state, usage }
-message_start                     → item.started { itemType: "assistant_message" }
-message_update (text_delta)       → content.delta { streamKind: "assistant_text", delta }
-message_update (thinking_delta)   → content.delta { streamKind: "reasoning_text", delta }
-message_update (toolcall_start)   → item.started { itemType: "command_execution"|"file_change" }
-message_update (toolcall_end)     → (no-op, wait for tool_execution_end)
-message_end                       → item.completed { itemType: "assistant_message" }
-tool_execution_start              → item.started { itemType: mapped from toolName }
-tool_execution_update             → content.delta { streamKind: "command_output", delta }
-tool_execution_end                → item.completed { itemType, status }
-auto_compaction_start             → runtime.warning { message: "Compacting context..." }
-auto_compaction_end               → runtime.warning { message: "Context compacted" }
-auto_retry_start                  → runtime.warning { message: "Retrying..." }
-auto_retry_end                    → (no event if success, runtime.error if failure)
-extension_error                   → runtime.error { message }
-```
+### 4. Session start + resume
 
-**Tool name → CanonicalItemType mapping:**
-- `bash` → `command_execution`
-- `read` → `file_change` (file_read doesn't exist as canonical, use file_change)
-- `edit`, `write` → `file_change`
-- others → `unknown`
+Resume is Phase 1, so plan for it immediately.
 
-#### server: Registry wiring
-- Update `ProviderAdapterRegistryLive` to include `PiAdapter`
-- Both adapters registered, selected by `ProviderKind`
+Use existing session persistence hooks:
+- `ProviderSessionDirectory`
+- `resumeCursor`
+- `runtimePayload`
 
-#### server: WebSocket API
-- Add Pi-specific methods if needed (initially none — Pi works through existing provider API)
-- Model list: when provider is `"pi"`, use `get_available_models` RPC → return to web
+Persist at least:
+- Pi provider kind
+- session/runtime status
+- Pi session file path or Pi-native resume token
+- last known model
+- any Pi resume cursor needed to restore thread continuity
 
-#### web: Provider Selection UI
-- Thread creation: add provider picker (dropdown: Codex / Pi)
-- Settings: global default provider
-- Model picker: dynamically populated based on selected provider
-- Thinking level: show selector when Pi is selected (Pi supports off/minimal/low/medium/high/xhigh)
+#### Start behavior
+- new thread: spawn Pi in new-session mode
+- resumed thread: spawn Pi with prior session path/token
+- after boot, verify readiness with a lightweight state/readiness command
+- if model is specified, set it during session startup
 
-#### web: Conditional UI
-- Hide Codex-specific UI when provider is Pi (e.g., Codex plan mode, spark model)
-- Show Pi status indicators (compaction happening, retry in progress)
+### 5. Send turn behavior
 
-### Phase 2: Approval Bridging
-**Goal:** Users can approve/decline tool executions for Pi sessions.
+Keep adapter API simple.
 
-#### Pi Extension: t3-approval-bridge.ts
-Ships as a bundled asset in T3 server. Passed to Pi via CLI: `pi --mode rpc --extension /path/to/t3-approval-bridge.ts`
+T3 calls `sendTurn` once. The Pi adapter decides whether to issue:
+- prompt
+- follow-up/continue style command
+- resumed turn command
 
-```typescript
-// Pseudocode
-export default function (pi: ExtensionAPI) {
-  pi.on("tool_call", async (event, ctx) => {
-    const toolName = event.toolCall.name;
-    const args = event.toolCall.arguments;
-    
-    // Ask T3 for approval via extension UI protocol
-    const decision = await ctx.ui.select(
-      `Allow ${toolName}?`,
-      ["Allow", "Allow for session", "Decline"],
-      { timeout: 0 } // no timeout, wait for user
-    );
-    
-    if (decision === "Decline") {
-      return { abort: true };
-    }
-    // Allow (or Allow for session — track in extension state)
-  });
-}
+Do **not** make T3 semantics depend on `isStreaming` transport state.
+
+### 6. Event translation
+
+Translate Pi events into canonical `ProviderRuntimeEvent`s.
+
+Use conservative mappings.
+
+#### Core mappings
+
+```text
+Pi event                     -> T3 runtime event
+---------------------------------------------------------------
+agent_start                  -> session.state.changed { state: "running" }
+agent_end                    -> session.state.changed { state: "ready" }
+turn_start                   -> turn.started
+turn_end                     -> turn.completed
+message_start                -> item.started { itemType: "assistant_message" }
+message_update text          -> content.delta { streamKind: "assistant_text" }
+message_update thinking      -> content.delta { streamKind: "reasoning_text" }
+message_end                  -> item.completed { itemType: "assistant_message" }
+tool_execution_start bash    -> item.started { itemType: "command_execution" }
+tool_execution_update bash   -> content.delta { streamKind: "command_output" }
+tool_execution_end bash      -> item.completed { itemType: "command_execution" }
+tool_execution_start edit    -> item.started { itemType: "file_change" }
+tool_execution_update edit   -> content.delta { streamKind: "file_change_output"|"unknown" }
+tool_execution_end edit      -> item.completed { itemType: "file_change" }
+file read tool activity      -> item.started/completed { itemType: "unknown" } or omit item wrapper if no clean fit
+extension_error              -> runtime.error
+process exit                 -> session.exited
 ```
 
-#### PiRpcManager: Extension UI handling
-- When Pi emits `extension_ui_request`, map to `request.opened` ProviderRuntimeEvent
-- Store pending request in `pendingExtensionUiRequests`
-- When T3 calls `respondToRequest`, send `extension_ui_response` to Pi's stdin
+Notes:
+- Do **not** map `read` to `file_change`
+- Prefer `unknown` over incorrect canonical semantics
+- If Pi provides usage/model info at turn end, attach it to `turn.completed`
 
-#### web: Approval UI
-- Already exists for Codex. Wire it to work with Pi's request events.
-- Map Pi's extension_ui_request fields to T3's approval dialog format.
+### 7. Registry wiring
 
-### Phase 3: Pi-Specific Features
-**Goal:** Expose Pi's unique capabilities in T3's UI.
+Update:
+- `ProviderAdapterRegistryLive`
+- any provider switch statements assuming Codex-only support
 
-#### Steering & Follow-up Messages
-- New WebSocket methods: `pi.steer`, `pi.followUp`
-- Web UI: during streaming, show "Steer" and "Follow-up" buttons/input
-- Maps to Pi's `steer` and `follow_up` RPC commands
+### 8. Web UI
 
-#### Compaction Controls
-- New WebSocket method: `pi.compact`
-- Web UI: button to trigger manual compaction, status indicator during auto-compaction
-- Maps to Pi's `compact` RPC command
+Phase 1 includes provider + model selection.
 
-#### Session Resume
-- Map ThreadId → Pi session file path (stored in adapter + persisted)
-- On `startSession` with `resumeCursor`, use `pi --mode rpc --session <path>`
-- Pi loads previous session state
+#### Thread/chat UI
+- add provider picker: `Codex | Pi`
+- lock provider after thread starts if current UX expects immutable provider per thread
+- model picker updates based on selected provider
 
-#### Model Hot-Switching
-- Already supported via `set_model` RPC command
-- Wire to T3's model picker — when user changes model mid-session, send `set_model`
+#### Settings UI
+- support default provider = Pi
+- allow Pi custom model slugs if built-in list is incomplete
+
+#### Conditional UI
+- hide Codex-only controls when Pi is selected
+- do not add Pi-only advanced controls yet
+
+### 9. Tests
+
+Move testing into MVP, not after UI.
+
+#### Contract/shared tests
+- provider kind expands cleanly
+- model helpers support Pi
+
+#### Adapter tests
+- fake Pi stdout event stream -> expected `ProviderRuntimeEvent`s
+- process exit/error handling
+- resume startup path
+- unsupported operations return expected errors
+
+#### Provider service integration tests
+- route Pi threads to Pi adapter
+- stream Pi runtime events through provider service
+- resume uses persisted Pi binding data
+
+#### Web tests
+- provider picker shows Pi
+- model picker switches by provider
+
+## Phase 2: Approval flow
+
+**Goal:** Add approval/user-input flow after MVP is stable.
+
+Preferred order:
+1. check whether Pi has a native approval/request mechanism
+2. if yes, map it directly
+3. if not, add a Pi extension bridge
+
+Do not assume extension-first until native support is ruled out.
+
+Possible implementation:
+- bundled `t3-approval-bridge.ts`
+- map Pi extension UI requests to `request.opened`
+- wire `respondToRequest` / `respondToUserInput`
+
+## Phase 3: Pi-specific UX
+
+After core provider support is stable:
+- steering/follow-up controls
+- manual compaction
+- richer session resume UX
+- better model hot-switch UX
+- Pi-specific status indicators
 
 ## Implementation Order
 
-1. `ProviderKind` union update (contracts)
-2. `PiRpcManager` (core subprocess management)
-3. `PiAdapter` layer (ProviderAdapterShape implementation)
-4. Registry wiring
-5. Web: provider picker + model selection
-6. Integration testing
-7. Phase 2: approval extension + bridging
-8. Phase 3: steering, compaction, resume
+1. Expand contracts/shared for `pi`
+2. Add Pi model/default plumbing
+3. Build `PiProcessClient`
+4. Build `PiAdapter`
+5. Wire provider registry + provider service paths
+6. Add adapter/integration tests
+7. Add web provider/model picker support
+8. Add Phase 1 resume persistence polish
+9. Ship MVP
+10. Later: approvals
+11. Later: Pi-native UX
 
-## Assumptions & Defaults
+## Assumptions
 
-- Pi binary found in PATH (`pi`). Configurable via `providerOptions.pi.binaryPath`.
-- Pi runs in `--no-session` mode by default (ephemeral). Session persistence added in Phase 3.
-- No approval flow in Phase 1 — Pi runs full-auto.
-- Pi's thinking level defaults to `medium` unless user specifies.
-- Each T3 thread gets its own Pi process (no process pooling).
-- If `get_available_models` returns empty, show setup instructions to user.
+- Pi binary available as `pi` by default
+- configurable via `providerOptions.pi.binaryPath`
+- Pi supports subprocess RPC mode via `pi --mode rpc`
+- Pi exposes enough session data to support Phase 1 resume
+- no approval flow in MVP
+- each Pi thread owns one Pi subprocess
 
-## Dissenting Notes
+## Non-goals for MVP
 
-- **Memory concern (minor):** Each Pi process ~100-200MB. With many threads, could be significant. Acceptable for desktop app. Monitor and document.
-- **rollbackThread unsupported:** Pi doesn't have native rollback. Stubbed with error. Could use Pi's `/fork` API later but adds complexity.
-- **Extension distribution:** The t3-approval-bridge extension needs to ship with T3's server. Adds a Pi-specific asset to manage. Acceptable complexity for the value it provides.
+- approval bridge
+- rollback/fork support
+- advanced Pi-only UI controls
+- generic cross-provider subprocess abstraction
+
+## Risks
+
+### 1. Pi resume semantics may be weaker than expected
+If true, still persist all resume metadata in Phase 1 and degrade gracefully.
+
+### 2. Event model mismatch
+Pi tool/read events may not fit T3 canon exactly. Prefer `unknown` over incorrect mapping.
+
+### 3. Memory usage
+One Pi process per thread may be expensive. Accept for MVP. Revisit only if usage proves problematic.
+
+## Why this plan is more optimal
+
+Compared with a Codex-manager clone approach, this plan is better because it:
+- ships the MVP faster
+- avoids premature shared abstraction
+- includes resume in Phase 1 as required
+- keeps event mapping honest
+- defers approval complexity until the core loop works
