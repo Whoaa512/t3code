@@ -37,113 +37,113 @@ import { PtyAdapter } from "./terminal/Services/PTY";
 import { AnalyticsService } from "./telemetry/Services/AnalyticsService";
 
 type RuntimePtyAdapterLoader = {
-	layer: Layer.Layer<PtyAdapter, never, FileSystem.FileSystem | Path.Path>;
+  layer: Layer.Layer<PtyAdapter, never, FileSystem.FileSystem | Path.Path>;
 };
 
 const runtimePtyAdapterLoaders = {
-	bun: () => import("./terminal/Layers/BunPTY"),
-	node: () => import("./terminal/Layers/NodePTY"),
+  bun: () => import("./terminal/Layers/BunPTY"),
+  node: () => import("./terminal/Layers/NodePTY"),
 } satisfies Record<string, () => Promise<RuntimePtyAdapterLoader>>;
 
 const makeRuntimePtyAdapterLayer = () =>
-	Effect.gen(function* () {
-		const runtime = process.versions.bun !== undefined ? "bun" : "node";
-		const loader = runtimePtyAdapterLoaders[runtime];
-		const ptyAdapterModule = yield* Effect.promise<RuntimePtyAdapterLoader>(loader);
-		return ptyAdapterModule.layer;
-	}).pipe(Layer.unwrap);
+  Effect.gen(function* () {
+    const runtime = process.versions.bun !== undefined ? "bun" : "node";
+    const loader = runtimePtyAdapterLoaders[runtime];
+    const ptyAdapterModule = yield* Effect.promise<RuntimePtyAdapterLoader>(loader);
+    return ptyAdapterModule.layer;
+  }).pipe(Layer.unwrap);
 
 export function makeServerProviderLayer(): Layer.Layer<
-	ProviderService,
-	ProviderUnsupportedError,
-	| SqlClient.SqlClient
-	| ServerConfig
-	| ServerSettingsService
-	| FileSystem.FileSystem
-	| AnalyticsService
+  ProviderService,
+  ProviderUnsupportedError,
+  | SqlClient.SqlClient
+  | ServerConfig
+  | ServerSettingsService
+  | FileSystem.FileSystem
+  | AnalyticsService
 > {
-	return Effect.gen(function* () {
-		const { providerEventLogPath } = yield* ServerConfig;
-		const nativeEventLogger = yield* makeEventNdjsonLogger(providerEventLogPath, {
-			stream: "native",
-		});
-		const canonicalEventLogger = yield* makeEventNdjsonLogger(providerEventLogPath, {
-			stream: "canonical",
-		});
-		const providerSessionDirectoryLayer = ProviderSessionDirectoryLive.pipe(
-			Layer.provide(ProviderSessionRuntimeRepositoryLive),
-		);
-		const codexAdapterLayer = makeCodexAdapterLive(
-			nativeEventLogger ? { nativeEventLogger } : undefined,
-		);
-		const claudeAdapterLayer = makeClaudeAdapterLive(
-			nativeEventLogger ? { nativeEventLogger } : undefined,
-		);
-		const piAdapterLayer = PiAdapterLive;
-		const adapterRegistryLayer = ProviderAdapterRegistryLive.pipe(
-			Layer.provide(codexAdapterLayer),
-			Layer.provide(claudeAdapterLayer),
-			Layer.provide(piAdapterLayer),
-			Layer.provideMerge(providerSessionDirectoryLayer),
-		);
-		return makeProviderServiceLive(
-			canonicalEventLogger ? { canonicalEventLogger } : undefined,
-		).pipe(Layer.provide(adapterRegistryLayer), Layer.provide(providerSessionDirectoryLayer));
-	}).pipe(Layer.unwrap);
+  return Effect.gen(function* () {
+    const { providerEventLogPath } = yield* ServerConfig;
+    const nativeEventLogger = yield* makeEventNdjsonLogger(providerEventLogPath, {
+      stream: "native",
+    });
+    const canonicalEventLogger = yield* makeEventNdjsonLogger(providerEventLogPath, {
+      stream: "canonical",
+    });
+    const providerSessionDirectoryLayer = ProviderSessionDirectoryLive.pipe(
+      Layer.provide(ProviderSessionRuntimeRepositoryLive),
+    );
+    const codexAdapterLayer = makeCodexAdapterLive(
+      nativeEventLogger ? { nativeEventLogger } : undefined,
+    );
+    const claudeAdapterLayer = makeClaudeAdapterLive(
+      nativeEventLogger ? { nativeEventLogger } : undefined,
+    );
+    const piAdapterLayer = PiAdapterLive;
+    const adapterRegistryLayer = ProviderAdapterRegistryLive.pipe(
+      Layer.provide(codexAdapterLayer),
+      Layer.provide(claudeAdapterLayer),
+      Layer.provide(piAdapterLayer),
+      Layer.provideMerge(providerSessionDirectoryLayer),
+    );
+    return makeProviderServiceLive(
+      canonicalEventLogger ? { canonicalEventLogger } : undefined,
+    ).pipe(Layer.provide(adapterRegistryLayer), Layer.provide(providerSessionDirectoryLayer));
+  }).pipe(Layer.unwrap);
 }
 
 export function makeServerRuntimeServicesLayer() {
-	const textGenerationLayer = RoutingTextGenerationLive;
-	const checkpointStoreLayer = CheckpointStoreLive.pipe(Layer.provide(GitCoreLive));
+  const textGenerationLayer = RoutingTextGenerationLive;
+  const checkpointStoreLayer = CheckpointStoreLive.pipe(Layer.provide(GitCoreLive));
 
-	const orchestrationLayer = OrchestrationEngineLive.pipe(
-		Layer.provide(OrchestrationProjectionPipelineLive),
-		Layer.provide(OrchestrationEventStoreLive),
-		Layer.provide(OrchestrationCommandReceiptRepositoryLive),
-	);
+  const orchestrationLayer = OrchestrationEngineLive.pipe(
+    Layer.provide(OrchestrationProjectionPipelineLive),
+    Layer.provide(OrchestrationEventStoreLive),
+    Layer.provide(OrchestrationCommandReceiptRepositoryLive),
+  );
 
-	const checkpointDiffQueryLayer = CheckpointDiffQueryLive.pipe(
-		Layer.provideMerge(OrchestrationProjectionSnapshotQueryLive),
-		Layer.provideMerge(checkpointStoreLayer),
-	);
+  const checkpointDiffQueryLayer = CheckpointDiffQueryLive.pipe(
+    Layer.provideMerge(OrchestrationProjectionSnapshotQueryLive),
+    Layer.provideMerge(checkpointStoreLayer),
+  );
 
-	const runtimeServicesLayer = Layer.mergeAll(
-		orchestrationLayer,
-		OrchestrationProjectionSnapshotQueryLive,
-		checkpointStoreLayer,
-		checkpointDiffQueryLayer,
-		RuntimeReceiptBusLive,
-	);
-	const runtimeIngestionLayer = ProviderRuntimeIngestionLive.pipe(
-		Layer.provideMerge(runtimeServicesLayer),
-	);
-	const providerCommandReactorLayer = ProviderCommandReactorLive.pipe(
-		Layer.provideMerge(runtimeServicesLayer),
-		Layer.provideMerge(GitCoreLive),
-		Layer.provideMerge(textGenerationLayer),
-	);
-	const checkpointReactorLayer = CheckpointReactorLive.pipe(
-		Layer.provideMerge(runtimeServicesLayer),
-	);
-	const orchestrationReactorLayer = OrchestrationReactorLive.pipe(
-		Layer.provideMerge(runtimeIngestionLayer),
-		Layer.provideMerge(providerCommandReactorLayer),
-		Layer.provideMerge(checkpointReactorLayer),
-	);
+  const runtimeServicesLayer = Layer.mergeAll(
+    orchestrationLayer,
+    OrchestrationProjectionSnapshotQueryLive,
+    checkpointStoreLayer,
+    checkpointDiffQueryLayer,
+    RuntimeReceiptBusLive,
+  );
+  const runtimeIngestionLayer = ProviderRuntimeIngestionLive.pipe(
+    Layer.provideMerge(runtimeServicesLayer),
+  );
+  const providerCommandReactorLayer = ProviderCommandReactorLive.pipe(
+    Layer.provideMerge(runtimeServicesLayer),
+    Layer.provideMerge(GitCoreLive),
+    Layer.provideMerge(textGenerationLayer),
+  );
+  const checkpointReactorLayer = CheckpointReactorLive.pipe(
+    Layer.provideMerge(runtimeServicesLayer),
+  );
+  const orchestrationReactorLayer = OrchestrationReactorLive.pipe(
+    Layer.provideMerge(runtimeIngestionLayer),
+    Layer.provideMerge(providerCommandReactorLayer),
+    Layer.provideMerge(checkpointReactorLayer),
+  );
 
-	const terminalLayer = TerminalManagerLive.pipe(Layer.provide(makeRuntimePtyAdapterLayer()));
+  const terminalLayer = TerminalManagerLive.pipe(Layer.provide(makeRuntimePtyAdapterLayer()));
 
-	const gitManagerLayer = GitManagerLive.pipe(
-		Layer.provideMerge(GitCoreLive),
-		Layer.provideMerge(GitHubCliLive),
-		Layer.provideMerge(textGenerationLayer),
-	);
+  const gitManagerLayer = GitManagerLive.pipe(
+    Layer.provideMerge(GitCoreLive),
+    Layer.provideMerge(GitHubCliLive),
+    Layer.provideMerge(textGenerationLayer),
+  );
 
-	return Layer.mergeAll(
-		orchestrationReactorLayer,
-		GitCoreLive,
-		gitManagerLayer,
-		terminalLayer,
-		KeybindingsLive,
-	).pipe(Layer.provideMerge(NodeServices.layer));
+  return Layer.mergeAll(
+    orchestrationReactorLayer,
+    GitCoreLive,
+    gitManagerLayer,
+    terminalLayer,
+    KeybindingsLive,
+  ).pipe(Layer.provideMerge(NodeServices.layer));
 }

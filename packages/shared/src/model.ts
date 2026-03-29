@@ -1,29 +1,29 @@
 import {
-	DEFAULT_MODEL_BY_PROVIDER,
-	MODEL_SLUG_ALIASES_BY_PROVIDER,
-	PI_THINKING_LEVEL_OPTIONS,
-	type ClaudeCodeEffort,
-	type ModelCapabilities,
-	type ModelSelection,
-	type PiThinkingLevel,
-	type ProviderKind,
+  DEFAULT_MODEL_BY_PROVIDER,
+  MODEL_SLUG_ALIASES_BY_PROVIDER,
+  PI_THINKING_LEVEL_OPTIONS,
+  type ClaudeCodeEffort,
+  type ModelCapabilities,
+  type ModelSelection,
+  type PiThinkingLevel,
+  type ProviderKind,
 } from "@t3tools/contracts";
 
 export interface SelectableModelOption {
-	slug: string;
-	name: string;
+  slug: string;
+  name: string;
 }
 
 // ── Effort helpers ────────────────────────────────────────────────────
 
 /** Check whether a capabilities object includes a given effort value. */
 export function hasEffortLevel(caps: ModelCapabilities, value: string): boolean {
-	return caps.reasoningEffortLevels.some((l) => l.value === value);
+  return caps.reasoningEffortLevels.some((l) => l.value === value);
 }
 
 /** Return the default effort value for a capabilities object, or null if none. */
 export function getDefaultEffort(caps: ModelCapabilities): string | null {
-	return caps.reasoningEffortLevels.find((l) => l.isDefault)?.value ?? null;
+  return caps.reasoningEffortLevels.find((l) => l.isDefault)?.value ?? null;
 }
 
 /**
@@ -37,31 +37,31 @@ export function getDefaultEffort(caps: ModelCapabilities): string | null {
  * applied via prompt text, not the effort API parameter.
  */
 export function resolveEffort(
-	caps: ModelCapabilities,
-	raw: string | null | undefined,
+  caps: ModelCapabilities,
+  raw: string | null | undefined,
 ): string | undefined {
-	const defaultValue = getDefaultEffort(caps);
-	const trimmed = typeof raw === "string" ? raw.trim() : null;
-	if (
-		trimmed &&
-		!caps.promptInjectedEffortLevels.includes(trimmed) &&
-		hasEffortLevel(caps, trimmed)
-	) {
-		return trimmed;
-	}
-	return defaultValue ?? undefined;
+  const defaultValue = getDefaultEffort(caps);
+  const trimmed = typeof raw === "string" ? raw.trim() : null;
+  if (
+    trimmed &&
+    !caps.promptInjectedEffortLevels.includes(trimmed) &&
+    hasEffortLevel(caps, trimmed)
+  ) {
+    return trimmed;
+  }
+  return defaultValue ?? undefined;
 }
 
 // ── Context window helpers ───────────────────────────────────────────
 
 /** Check whether a capabilities object includes a given context window value. */
 export function hasContextWindowOption(caps: ModelCapabilities, value: string): boolean {
-	return caps.contextWindowOptions.some((o) => o.value === value);
+  return caps.contextWindowOptions.some((o) => o.value === value);
 }
 
 /** Return the default context window value, or `null` if none is defined. */
 export function getDefaultContextWindow(caps: ModelCapabilities): string | null {
-	return caps.contextWindowOptions.find((o) => o.isDefault)?.value ?? null;
+  return caps.contextWindowOptions.find((o) => o.isDefault)?.value ?? null;
 }
 
 /**
@@ -77,95 +77,95 @@ export function getDefaultContextWindow(caps: ModelCapabilities): string | null 
  * "not specified".
  */
 export function resolveContextWindow(
-	caps: ModelCapabilities,
-	raw: string | null | undefined,
+  caps: ModelCapabilities,
+  raw: string | null | undefined,
 ): string | undefined {
-	const defaultValue = getDefaultContextWindow(caps);
-	if (!raw) return defaultValue ?? undefined;
-	return hasContextWindowOption(caps, raw) ? raw : (defaultValue ?? undefined);
+  const defaultValue = getDefaultContextWindow(caps);
+  if (!raw) return defaultValue ?? undefined;
+  return hasContextWindowOption(caps, raw) ? raw : (defaultValue ?? undefined);
 }
 
 export function isClaudeUltrathinkPrompt(text: string | null | undefined): boolean {
-	return typeof text === "string" && /\bultrathink\b/i.test(text);
+  return typeof text === "string" && /\bultrathink\b/i.test(text);
 }
 
 export function normalizeModelSlug(
-	model: string | null | undefined,
-	provider: ProviderKind = "codex",
+  model: string | null | undefined,
+  provider: ProviderKind = "codex",
 ): string | null {
-	if (typeof model !== "string") {
-		return null;
-	}
+  if (typeof model !== "string") {
+    return null;
+  }
 
-	const trimmed = model.trim();
-	if (!trimmed) {
-		return null;
-	}
+  const trimmed = model.trim();
+  if (!trimmed) {
+    return null;
+  }
 
-	const aliases = MODEL_SLUG_ALIASES_BY_PROVIDER[provider] as Record<string, string>;
-	const aliased = Object.prototype.hasOwnProperty.call(aliases, trimmed)
-		? aliases[trimmed]
-		: undefined;
-	return typeof aliased === "string" ? aliased : trimmed;
+  const aliases = MODEL_SLUG_ALIASES_BY_PROVIDER[provider] as Record<string, string>;
+  const aliased = Object.prototype.hasOwnProperty.call(aliases, trimmed)
+    ? aliases[trimmed]
+    : undefined;
+  return typeof aliased === "string" ? aliased : trimmed;
 }
 
 export function resolveSelectableModel(
-	provider: ProviderKind,
-	value: string | null | undefined,
-	options: ReadonlyArray<SelectableModelOption>,
+  provider: ProviderKind,
+  value: string | null | undefined,
+  options: ReadonlyArray<SelectableModelOption>,
 ): string | null {
-	if (typeof value !== "string") {
-		return null;
-	}
+  if (typeof value !== "string") {
+    return null;
+  }
 
-	const trimmed = value.trim();
-	if (!trimmed) {
-		return null;
-	}
+  const trimmed = value.trim();
+  if (!trimmed) {
+    return null;
+  }
 
-	const direct = options.find((option) => option.slug === trimmed);
-	if (direct) {
-		return direct.slug;
-	}
+  const direct = options.find((option) => option.slug === trimmed);
+  if (direct) {
+    return direct.slug;
+  }
 
-	const byName = options.find((option) => option.name.toLowerCase() === trimmed.toLowerCase());
-	if (byName) {
-		return byName.slug;
-	}
+  const byName = options.find((option) => option.name.toLowerCase() === trimmed.toLowerCase());
+  if (byName) {
+    return byName.slug;
+  }
 
-	const normalized = normalizeModelSlug(trimmed, provider);
-	if (!normalized) {
-		return null;
-	}
+  const normalized = normalizeModelSlug(trimmed, provider);
+  if (!normalized) {
+    return null;
+  }
 
-	const resolved = options.find((option) => option.slug === normalized);
-	return resolved ? resolved.slug : null;
+  const resolved = options.find((option) => option.slug === normalized);
+  return resolved ? resolved.slug : null;
 }
 
 export function resolveModelSlug(model: string | null | undefined, provider: ProviderKind): string {
-	const normalized = normalizeModelSlug(model, provider);
-	if (!normalized) {
-		return DEFAULT_MODEL_BY_PROVIDER[provider];
-	}
-	return normalized;
+  const normalized = normalizeModelSlug(model, provider);
+  if (!normalized) {
+    return DEFAULT_MODEL_BY_PROVIDER[provider];
+  }
+  return normalized;
 }
 
 export function resolveApiModelIdForPi(modelSelection: ModelSelection): string {
-	return modelSelection.model;
+  return modelSelection.model;
 }
 
 export function resolveModelSlugForProvider(
-	provider: ProviderKind,
-	model: string | null | undefined,
+  provider: ProviderKind,
+  model: string | null | undefined,
 ): string {
-	return resolveModelSlug(model, provider);
+  return resolveModelSlug(model, provider);
 }
 
 /** Trim a string, returning null for empty/missing values. */
 export function trimOrNull<T extends string>(value: T | null | undefined): T | null {
-	if (typeof value !== "string") return null;
-	const trimmed = value.trim() as T;
-	return trimmed || null;
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim() as T;
+  return trimmed || null;
 }
 
 /**
@@ -180,50 +180,50 @@ export function trimOrNull<T extends string>(value: T | null | undefined): T | n
  * to the effective value, not stripped to `undefined` for defaults.
  */
 export function resolveApiModelId(modelSelection: ModelSelection): string {
-	switch (modelSelection.provider) {
-		case "claudeAgent": {
-			switch (modelSelection.options?.contextWindow) {
-				case "1m":
-					return `${modelSelection.model}[1m]`;
-				default:
-					return modelSelection.model;
-			}
-		}
-		case "pi":
-		default: {
-			return modelSelection.model;
-		}
-	}
+  switch (modelSelection.provider) {
+    case "claudeAgent": {
+      switch (modelSelection.options?.contextWindow) {
+        case "1m":
+          return `${modelSelection.model}[1m]`;
+        default:
+          return modelSelection.model;
+      }
+    }
+    case "pi":
+    default: {
+      return modelSelection.model;
+    }
+  }
 }
 
 export function applyClaudePromptEffortPrefix(
-	text: string,
-	effort: ClaudeCodeEffort | null | undefined,
+  text: string,
+  effort: ClaudeCodeEffort | null | undefined,
 ): string {
-	const trimmed = text.trim();
-	if (!trimmed) {
-		return trimmed;
-	}
-	if (effort !== "ultrathink") {
-		return trimmed;
-	}
-	if (trimmed.startsWith("Ultrathink:")) {
-		return trimmed;
-	}
-	return `Ultrathink:\n${trimmed}`;
+  const trimmed = text.trim();
+  if (!trimmed) {
+    return trimmed;
+  }
+  if (effort !== "ultrathink") {
+    return trimmed;
+  }
+  if (trimmed.startsWith("Ultrathink:")) {
+    return trimmed;
+  }
+  return `Ultrathink:\n${trimmed}`;
 }
 
 export function getPiThinkingLevelOptions(): ReadonlyArray<PiThinkingLevel> {
-	return PI_THINKING_LEVEL_OPTIONS;
+  return PI_THINKING_LEVEL_OPTIONS;
 }
 
 export function normalizePiThinkingLevel(value: string | null | undefined): PiThinkingLevel | null {
-	if (typeof value !== "string") return null;
-	const trimmed = value.trim();
-	if (!trimmed) return null;
-	return PI_THINKING_LEVEL_OPTIONS.find((option) => option === trimmed) ?? null;
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  return PI_THINKING_LEVEL_OPTIONS.find((option) => option === trimmed) ?? null;
 }
 
 export function isOpaqueProviderModel(provider: ProviderKind, model: string): boolean {
-	return provider === "pi" && model.includes("/");
+  return provider === "pi" && model.includes("/");
 }

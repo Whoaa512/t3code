@@ -16,108 +16,108 @@ import type { TextGenerationError } from "../Errors.ts";
 export type TextGenerationProvider = "codex" | "claudeAgent" | "pi";
 
 export interface CommitMessageGenerationInput {
-	cwd: string;
-	branch: string | null;
-	stagedSummary: string;
-	stagedPatch: string;
-	/** When true, the model also returns a semantic branch name for the change. */
-	includeBranch?: boolean;
-	/** What model and provider to use for generation. */
-	modelSelection: ModelSelection;
+  cwd: string;
+  branch: string | null;
+  stagedSummary: string;
+  stagedPatch: string;
+  /** When true, the model also returns a semantic branch name for the change. */
+  includeBranch?: boolean;
+  /** What model and provider to use for generation. */
+  modelSelection: ModelSelection;
 }
 
 export interface CommitMessageGenerationResult {
-	subject: string;
-	body: string;
-	/** Only present when `includeBranch` was set on the input. */
-	branch?: string | undefined;
+  subject: string;
+  body: string;
+  /** Only present when `includeBranch` was set on the input. */
+  branch?: string | undefined;
 }
 
 export interface PrContentGenerationInput {
-	cwd: string;
-	baseBranch: string;
-	headBranch: string;
-	commitSummary: string;
-	diffSummary: string;
-	diffPatch: string;
-	/** What model and provider to use for generation. */
-	modelSelection: ModelSelection;
+  cwd: string;
+  baseBranch: string;
+  headBranch: string;
+  commitSummary: string;
+  diffSummary: string;
+  diffPatch: string;
+  /** What model and provider to use for generation. */
+  modelSelection: ModelSelection;
 }
 
 export interface PrContentGenerationResult {
-	title: string;
-	body: string;
+  title: string;
+  body: string;
 }
 
 export interface BranchNameGenerationInput {
-	cwd: string;
-	message: string;
-	attachments?: ReadonlyArray<ChatAttachment> | undefined;
-	/** What model and provider to use for generation. */
-	modelSelection: ModelSelection;
+  cwd: string;
+  message: string;
+  attachments?: ReadonlyArray<ChatAttachment> | undefined;
+  /** What model and provider to use for generation. */
+  modelSelection: ModelSelection;
 }
 
 export interface BranchNameGenerationResult {
-	branch: string;
+  branch: string;
 }
 
 export interface ThreadTitleGenerationInput {
-	cwd: string;
-	message: string;
-	attachments?: ReadonlyArray<ChatAttachment> | undefined;
-	/** What model and provider to use for generation. */
-	modelSelection: ModelSelection;
+  cwd: string;
+  message: string;
+  attachments?: ReadonlyArray<ChatAttachment> | undefined;
+  /** What model and provider to use for generation. */
+  modelSelection: ModelSelection;
 }
 
 export interface ThreadTitleGenerationResult {
-	title: string;
+  title: string;
 }
 
 export interface TextGenerationService {
-	generateCommitMessage(
-		input: CommitMessageGenerationInput,
-	): Promise<CommitMessageGenerationResult>;
-	generatePrContent(input: PrContentGenerationInput): Promise<PrContentGenerationResult>;
-	generateBranchName(input: BranchNameGenerationInput): Promise<BranchNameGenerationResult>;
-	generateThreadTitle(input: ThreadTitleGenerationInput): Promise<ThreadTitleGenerationResult>;
+  generateCommitMessage(
+    input: CommitMessageGenerationInput,
+  ): Promise<CommitMessageGenerationResult>;
+  generatePrContent(input: PrContentGenerationInput): Promise<PrContentGenerationResult>;
+  generateBranchName(input: BranchNameGenerationInput): Promise<BranchNameGenerationResult>;
+  generateThreadTitle(input: ThreadTitleGenerationInput): Promise<ThreadTitleGenerationResult>;
 }
 
 /**
  * TextGenerationShape - Service API for commit/PR text generation.
  */
 export interface TextGenerationShape {
-	/**
-	 * Generate a commit message from staged change context.
-	 */
-	readonly generateCommitMessage: (
-		input: CommitMessageGenerationInput,
-	) => Effect.Effect<CommitMessageGenerationResult, TextGenerationError>;
+  /**
+   * Generate a commit message from staged change context.
+   */
+  readonly generateCommitMessage: (
+    input: CommitMessageGenerationInput,
+  ) => Effect.Effect<CommitMessageGenerationResult, TextGenerationError>;
 
-	/**
-	 * Generate pull request title/body from branch and diff context.
-	 */
-	readonly generatePrContent: (
-		input: PrContentGenerationInput,
-	) => Effect.Effect<PrContentGenerationResult, TextGenerationError>;
+  /**
+   * Generate pull request title/body from branch and diff context.
+   */
+  readonly generatePrContent: (
+    input: PrContentGenerationInput,
+  ) => Effect.Effect<PrContentGenerationResult, TextGenerationError>;
 
-	/**
-	 * Generate a concise branch name from a user message.
-	 */
-	readonly generateBranchName: (
-		input: BranchNameGenerationInput,
-	) => Effect.Effect<BranchNameGenerationResult, TextGenerationError>;
+  /**
+   * Generate a concise branch name from a user message.
+   */
+  readonly generateBranchName: (
+    input: BranchNameGenerationInput,
+  ) => Effect.Effect<BranchNameGenerationResult, TextGenerationError>;
 
-	/**
-	 * Generate a concise thread title from a user's first message.
-	 */
-	readonly generateThreadTitle: (
-		input: ThreadTitleGenerationInput,
-	) => Effect.Effect<ThreadTitleGenerationResult, TextGenerationError>;
+  /**
+   * Generate a concise thread title from a user's first message.
+   */
+  readonly generateThreadTitle: (
+    input: ThreadTitleGenerationInput,
+  ) => Effect.Effect<ThreadTitleGenerationResult, TextGenerationError>;
 }
 
 /**
  * TextGeneration - Service tag for commit and PR text generation.
  */
 export class TextGeneration extends ServiceMap.Service<TextGeneration, TextGenerationShape>()(
-	"t3/git/Services/TextGeneration",
+  "t3/git/Services/TextGeneration",
 ) {}
