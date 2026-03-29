@@ -16,7 +16,96 @@ import { PiProvider } from "../Services/PiProvider";
 import { ServerSettingsError, ServerSettingsService } from "../../serverSettings";
 
 const PROVIDER = "pi" as const;
-const BUILT_IN_MODELS: ReadonlyArray<ServerProviderModel> = [];
+const BUILT_IN_MODELS: ReadonlyArray<ServerProviderModel> = [
+	{
+		slug: "anthropic/claude-sonnet-4-20250514",
+		name: "Claude Sonnet 4",
+		isCustom: false,
+		capabilities: {
+			reasoningEffortLevels: [
+				{ value: "low", label: "Low" },
+				{ value: "medium", label: "Medium" },
+				{ value: "high", label: "High", isDefault: true },
+			],
+			supportsFastMode: false,
+			supportsThinkingToggle: false,
+			contextWindowOptions: [],
+			promptInjectedEffortLevels: [],
+		},
+	},
+	{
+		slug: "anthropic/claude-opus-4-20250514",
+		name: "Claude Opus 4",
+		isCustom: false,
+		capabilities: {
+			reasoningEffortLevels: [
+				{ value: "low", label: "Low" },
+				{ value: "medium", label: "Medium" },
+				{ value: "high", label: "High", isDefault: true },
+			],
+			supportsFastMode: false,
+			supportsThinkingToggle: false,
+			contextWindowOptions: [],
+			promptInjectedEffortLevels: [],
+		},
+	},
+	{
+		slug: "anthropic/claude-haiku-4-5-20251001",
+		name: "Claude Haiku 4.5",
+		isCustom: false,
+		capabilities: {
+			reasoningEffortLevels: [],
+			supportsFastMode: false,
+			supportsThinkingToggle: true,
+			contextWindowOptions: [],
+			promptInjectedEffortLevels: [],
+		},
+	},
+	{
+		slug: "google/gemini-2.5-pro",
+		name: "Gemini 2.5 Pro",
+		isCustom: false,
+		capabilities: {
+			reasoningEffortLevels: [
+				{ value: "low", label: "Low" },
+				{ value: "medium", label: "Medium" },
+				{ value: "high", label: "High", isDefault: true },
+			],
+			supportsFastMode: false,
+			supportsThinkingToggle: false,
+			contextWindowOptions: [],
+			promptInjectedEffortLevels: [],
+		},
+	},
+	{
+		slug: "google/gemini-2.5-flash",
+		name: "Gemini 2.5 Flash",
+		isCustom: false,
+		capabilities: {
+			reasoningEffortLevels: [
+				{ value: "low", label: "Low" },
+				{ value: "medium", label: "Medium" },
+				{ value: "high", label: "High", isDefault: true },
+			],
+			supportsFastMode: false,
+			supportsThinkingToggle: false,
+			contextWindowOptions: [],
+			promptInjectedEffortLevels: [],
+		},
+	},
+	{
+		slug: "openai/gpt-4.1",
+		name: "GPT-4.1",
+		isCustom: false,
+		capabilities: {
+			reasoningEffortLevels: [],
+			supportsFastMode: false,
+			supportsThinkingToggle: false,
+			contextWindowOptions: [],
+			promptInjectedEffortLevels: [],
+		},
+	},
+];
 
 const runPiCommand = (args: ReadonlyArray<string>) =>
 	Effect.gen(function* () {
