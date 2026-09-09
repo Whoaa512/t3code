@@ -1,0 +1,292 @@
+// @effect-diagnostics nodeBuiltinImport:off
+import * as NodeFSP from "node:fs/promises";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { expect, it } from "@effect/vitest";
+import {
+  ApprovalRequestId,
+  PiSettings,
+  ProviderInstanceId,
+  ThreadId,
+  type ProviderRuntimeEvent,
+} from "@t3tools/contracts";
+import * as Deferred from "effect/Deferred";
+import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
+
+import { writeFakeCli } from "../../testUtils/fakeCli.ts";
+import { makePiAdapter } from "./PiAdapter.ts";
+
+const decodePiSettings = Schema.decodeSync(PiSettings);
+const instanceId = ProviderInstanceId.make("pi-test");
+
+const fakePiSource = String.raw`
+import { appendFileSync } from "node:fs";
+const log = process.env.PI_TEST_LOG;
+appendFileSync(log, JSON.stringify({ type: "launch", args: process.argv.slice(2), cwd: process.cwd(), home: process.env.HOME, surface: process.env.SUPACODE_SURFACE_ID }) + "\n");
+let buffer = "";
+let dialog = 0;
+const dialogs = [
+  { type: "extension_ui_request", id: "select-1", method: "select", title: "Pick", options: ["A", "B"] },
+  { type: "extension_ui_request", id: "confirm-1", method: "confirm", title: "Confirm", message: "Continue?" },
+  { type: "extension_ui_request", id: "input-1", method: "input", title: "Input", placeholder: "Value" },
+  { type: "extension_ui_request", id: "editor-1", method: "editor", title: "Editor", prefill: "draft" },
+];
+const emit = (value) => process.stdout.write(JSON.stringify(value) + "\n");
+const respond = (command, data) => emit({ type: "response", command: command.type, success: true, id: command.id, ...(data ? { data } : {}) });
+const finish = () => {
+  emit({ type: "message_end", message: { role: "assistant", stopReason: "stop" } });
+  emit({ type: "agent_end", messages: [] });
+  emit({ type: "agent_settled" });
+};
+const handle = (command) => {
+  appendFileSync(log, JSON.stringify(command) + "\n");
+  if (command.type === "get_state") return respond(command, { sessionId: "native-session", sessionFile: "/tmp/native-session.jsonl", model: { provider: "anthropic", id: "claude-sonnet" } });
+  if (command.type === "prompt") {
+    respond(command);
+    if (command.message === "error") return process.stdout.write("{not-json}\n");
+    emit({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "hello 🐕" } });
+    emit({ type: "tool_execution_start", toolCallId: "tool-1", toolName: "bash", args: { command: "pwd" } });
+    emit({ type: "tool_execution_update", toolCallId: "tool-1", toolName: "bash", partialResult: { content: [{ type: "text", text: "partial" }] } });
+    emit({ type: "tool_execution_end", toolCallId: "tool-1", toolName: "bash", result: { content: [{ type: "text", text: "done" }] }, isError: false });
+    if (command.message === "cancel") {
+      emit({ type: "agent_end", messages: [], willRetry: false });
+      return emit({ type: "extension_ui_request", id: "cancel-1", method: "input", title: "Waiting" });
+    }
+    return emit(dialogs[dialog]);
+  }
+  if (command.type === "extension_ui_response") {
+    dialog++;
+    if (dialog < dialogs.length) emit(dialogs[dialog]);
+    else finish();
+    return;
+  }
+  respond(command);
+};
+process.stdin.on("data", (chunk) => {
+  buffer += chunk.toString("utf8");
+  for (;;) {
+    const newline = buffer.indexOf("\n");
+    if (newline < 0) break;
+    const line = buffer.slice(0, newline);
+    buffer = buffer.slice(newline + 1);
+    if (line) handle(JSON.parse(line));
+  }
+});
+`;
+
+const testLayer = NodeServices.layer;
+
+it.layer(testLayer)("PiAdapter fake RPC", (it) => {
+  it.effect("streams tools through settlement and round-trips semantic dialogs", () =>
+    Effect.gen(function* () {
+      const root = yield* Effect.promise(() => NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-pi-")));
+      const log = NodePath.join(root, "rpc.jsonl");
+      const binaryPath = writeFakeCli({
+        directory: root,
+        name: "pi",
+        source: fakePiSource,
+        env: { PI_TEST_LOG: log },
+      });
+      const adapter = yield* makePiAdapter(decodePiSettings({ binaryPath }), {
+        instanceId,
+        environment: {
+          ...process.env,
+          HOME: NodePath.join(root, "home"),
+          SUPACODE_SURFACE_ID: "must-not-leak",
+        },
+        defaultCwd: root,
+        compatibilityExtensionPath: "/tmp/t3-pi-extension.mjs",
+      });
+      const threadId = ThreadId.make("pi-thread");
+      const session = yield* adapter.startSession({
+        threadId,
+        providerInstanceId: instanceId,
+        runtimeMode: "full-access",
+        modelSelection: { instanceId, model: "anthropic/claude-sonnet" },
+      });
+      expect(session.resumeCursor).toEqual({
+        schemaVersion: 1,
+        sessionId: "native-session",
+        sessionFile: "/tmp/native-session.jsonl",
+      });
+
+      const seen: ProviderRuntimeEvent[] = [];
+      const completed = yield* Deferred.make<void>();
+      const eventFiber = yield* Effect.forkChild(
+        Stream.runForEach(adapter.streamEvents, (event) =>
+          Effect.gen(function* () {
+            seen.push(event);
+            if (event.type === "user-input.requested" && event.requestId) {
+              const header = event.payload.questions[0]?.header;
+              const answers =
+                header === "Pick"
+                  ? { value: "B" }
+                  : header === "Confirm"
+                    ? { confirmed: "true" }
+                    : header === "Input"
+                      ? { value: "typed" }
+                      : { value: "edited\ntext" };
+              yield* adapter.respondToUserInput(
+                threadId,
+                ApprovalRequestId.make(event.requestId),
+                answers,
+              );
+            }
+            if (event.type === "turn.completed") yield* Deferred.succeed(completed, undefined);
+          }),
+        ),
+      );
+
+      yield* adapter.sendTurn({ threadId, input: "dogfood" });
+      yield* Deferred.await(completed);
+      yield* Fiber.interrupt(eventFiber);
+
+      expect(seen.some((event) => event.type === "content.delta" && event.payload.delta === "hello 🐕")).toBe(true);
+      expect(seen.some((event) => event.type === "item.completed" && event.itemId === "tool-1")).toBe(true);
+      expect(seen.filter((event) => event.type === "user-input.requested")).toHaveLength(4);
+      expect(seen.at(-1)).toMatchObject({ type: "turn.completed", payload: { state: "completed" } });
+
+      yield* adapter.stopSession(threadId);
+      const realRoot = yield* Effect.promise(() => NodeFSP.realpath(root));
+      const lines = (yield* Effect.promise(() => NodeFSP.readFile(log, "utf8")))
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line));
+      expect(lines[0]).toMatchObject({
+        type: "launch",
+        cwd: realRoot,
+        home: NodePath.join(root, "home"),
+      });
+      expect(lines[0].surface).toBeUndefined();
+      expect(lines[0].args).toEqual([
+        "--mode",
+        "rpc",
+        "-e",
+        "/tmp/t3-pi-extension.mjs",
+        "--model",
+        "anthropic/claude-sonnet",
+      ]);
+      expect(lines.filter((line) => line.type === "extension_ui_response")).toEqual([
+        { type: "extension_ui_response", id: "select-1", value: "B" },
+        { type: "extension_ui_response", id: "confirm-1", confirmed: true },
+        { type: "extension_ui_response", id: "input-1", value: "typed" },
+        { type: "extension_ui_response", id: "editor-1", value: "edited\ntext" },
+      ]);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("resumes the native session and clears queues, dialogs, and work on cancel", () =>
+    Effect.gen(function* () {
+      const root = yield* Effect.promise(() => NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-pi-resume-")));
+      const log = NodePath.join(root, "rpc.jsonl");
+      const binaryPath = writeFakeCli({
+        directory: root,
+        name: "pi",
+        source: fakePiSource,
+        env: { PI_TEST_LOG: log },
+      });
+      const adapter = yield* makePiAdapter(decodePiSettings({ binaryPath, launchArgs: "--name dogfood" }), {
+        instanceId,
+        environment: { ...process.env },
+        defaultCwd: root,
+        compatibilityExtensionPath: "/tmp/compat.mjs",
+      });
+      const threadId = ThreadId.make("pi-resume-thread");
+      yield* adapter.startSession({
+        threadId,
+        providerInstanceId: instanceId,
+        runtimeMode: "full-access",
+        resumeCursor: {
+          schemaVersion: 1,
+          sessionId: "native-session",
+          sessionFile: "/tmp/native-session.jsonl",
+        },
+      });
+      const requested = yield* Deferred.make<void>();
+      const fiber = yield* Effect.forkChild(
+        Stream.runForEach(adapter.streamEvents, (event) =>
+          event.type === "user-input.requested"
+            ? Deferred.succeed(requested, undefined).pipe(Effect.asVoid)
+            : Effect.void,
+        ),
+      );
+      const turn = yield* adapter.sendTurn({ threadId, input: "cancel" });
+      yield* Deferred.await(requested);
+      expect((yield* adapter.listSessions())[0]?.activeTurnId).toBe(turn.turnId);
+      yield* adapter.interruptTurn(threadId, turn.turnId);
+      yield* adapter.stopSession(threadId);
+      yield* Fiber.interrupt(fiber);
+
+      const lines = (yield* Effect.promise(() => NodeFSP.readFile(log, "utf8")))
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line));
+      expect(lines[0].args).toEqual([
+        "--name",
+        "dogfood",
+        "--mode",
+        "rpc",
+        "-e",
+        "/tmp/compat.mjs",
+        "--session",
+        "/tmp/native-session.jsonl",
+      ]);
+      const cancellation = lines.filter((line) =>
+        ["clear_queue", "extension_ui_response", "abort"].includes(line.type),
+      );
+      expect(cancellation.map((line) => line.type)).toEqual([
+        "clear_queue",
+        "extension_ui_response",
+        "abort",
+      ]);
+      expect(cancellation[1]).toMatchObject({ id: "cancel-1", cancelled: true });
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("terminates the turn and session on malformed provider output", () =>
+    Effect.gen(function* () {
+      const root = yield* Effect.promise(() => NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-pi-error-")));
+      const log = NodePath.join(root, "rpc.jsonl");
+      const binaryPath = writeFakeCli({
+        directory: root,
+        name: "pi",
+        source: fakePiSource,
+        env: { PI_TEST_LOG: log },
+      });
+      const adapter = yield* makePiAdapter(decodePiSettings({ binaryPath }), {
+        instanceId,
+        environment: { ...process.env },
+        defaultCwd: root,
+        compatibilityExtensionPath: "/tmp/compat.mjs",
+      });
+      const threadId = ThreadId.make("pi-error-thread");
+      yield* adapter.startSession({
+        threadId,
+        providerInstanceId: instanceId,
+        runtimeMode: "full-access",
+      });
+      const exited = yield* Deferred.make<void>();
+      const seen: ProviderRuntimeEvent[] = [];
+      const fiber = yield* Effect.forkChild(
+        Stream.runForEach(adapter.streamEvents, (event) => {
+          seen.push(event);
+          return event.type === "session.exited"
+            ? Deferred.succeed(exited, undefined).pipe(Effect.asVoid)
+            : Effect.void;
+        }),
+      );
+      yield* adapter.sendTurn({ threadId, input: "error" });
+      yield* Deferred.await(exited);
+      yield* Fiber.interrupt(fiber);
+
+      expect(seen.some((event) => event.type === "runtime.error")).toBe(true);
+      expect(seen.some((event) => event.type === "turn.completed" && event.payload.state === "failed")).toBe(true);
+      expect(yield* adapter.hasSession(threadId)).toBe(false);
+    }).pipe(Effect.scoped),
+  );
+});
