@@ -2,6 +2,7 @@ export const PI_COMPATIBILITY_EXTENSION_SOURCE = `
 const text = (value, details) => ({ content: [{ type: "text", text: value }], details });
 
 export default function t3PiCompatibility(pi) {
+  pi.on("session_start", () => {
   pi.registerTool({
     name: "question",
     label: "Question",
@@ -131,6 +132,7 @@ export default function t3PiCompatibility(pi) {
       }
       return text(answers.map((answer) => answer.id + ": " + answer.label).join("\\n"), { answers, cancelled: false });
     },
+  });
   });
 }
 `;

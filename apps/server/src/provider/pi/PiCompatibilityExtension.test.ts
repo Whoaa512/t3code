@@ -9,10 +9,18 @@ interface ToolDefinition {
 
 function loadTools() {
 	const tools = new Map<string, ToolDefinition>();
+	let onSessionStart: (() => void) | undefined;
 	const factory = new Function(
 		`${PI_COMPATIBILITY_EXTENSION_SOURCE.replace("export default function", "function")}; return t3PiCompatibility;`,
 	)() as (pi: { registerTool: (tool: ToolDefinition) => void }) => void;
-	factory({ registerTool: (tool) => tools.set(tool.name, tool) });
+	factory({
+		registerTool: (tool) => tools.set(tool.name, tool),
+		on: (event: string, handler: () => void) => {
+			if (event === "session_start") onSessionStart = handler;
+		},
+	});
+	if (!onSessionStart) throw new Error("session_start handler was not registered");
+	onSessionStart();
 	return tools;
 }
 
