@@ -51,6 +51,9 @@ const handle = (command) => {
   appendFileSync(log, JSON.stringify(command) + "\n");
   if (command.type === "get_state") return respond(command, { sessionId, sessionFile, isStreaming, model: { provider: "anthropic", id: "claude-sonnet" } });
   if (command.type === "prompt") {
+    if (command.message === "preflight-error") {
+      return emit({ type: "response", command: command.type, success: false, id: command.id, error: "Preflight rejected: missing API key." });
+    }
     if (command.message === "handled") {
       sessionId = "replacement-session";
       sessionFile = "/tmp/replacement-session.jsonl";
@@ -383,6 +386,59 @@ it.layer(testLayer)("PiAdapter fake RPC", (it) => {
 				seen.some((event) => event.type === "turn.completed" && event.payload.state === "failed"),
 			).toBe(true);
 			expect(yield* adapter.hasSession(threadId)).toBe(false);
+		}).pipe(Effect.scoped),
+	);
+
+	it.effect("fails exactly once when preflight rejects before agent_start", () =>
+		Effect.gen(function* () {
+			const root = yield* Effect.promise(() =>
+				NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-pi-preflight-")),
+			);
+			const binaryPath = writeFakeCli({
+				directory: root,
+				name: "pi",
+				source: fakePiSource,
+				env: { PI_TEST_LOG: NodePath.join(root, "rpc.jsonl") },
+			});
+			const adapter = yield* makePiAdapter(decodePiSettings({ binaryPath }), {
+				instanceId,
+				environment: { ...process.env },
+				defaultCwd: root,
+				compatibilityExtensionPath: "/tmp/compat.mjs",
+			});
+			const threadId = ThreadId.make("pi-preflight-thread");
+			yield* adapter.startSession({
+				threadId,
+				providerInstanceId: instanceId,
+				runtimeMode: "full-access",
+			});
+			const seen: ProviderRuntimeEvent[] = [];
+			const completed = yield* Deferred.make<void>();
+			const fiber = yield* Effect.forkChild(
+				Stream.runForEach(adapter.streamEvents, (event) => {
+					seen.push(event);
+					return event.type === "turn.completed"
+						? Deferred.succeed(completed, undefined).pipe(Effect.asVoid)
+						: Effect.void;
+				}),
+			);
+
+			const error = yield* adapter
+				.sendTurn({ threadId, input: "preflight-error" })
+				.pipe(Effect.flip);
+			yield* Deferred.await(completed);
+			yield* Fiber.interrupt(fiber);
+
+			expect(error.message).toContain("Preflight rejected: missing API key.");
+			const completions = seen.filter((event) => event.type === "turn.completed");
+			expect(completions).toHaveLength(1);
+			expect(completions[0]).toMatchObject({
+				payload: { state: "failed", errorMessage: error.message },
+			});
+			expect((yield* adapter.listSessions())[0]).toMatchObject({
+				status: "error",
+				lastError: error.message,
+			});
 		}).pipe(Effect.scoped),
 	);
 

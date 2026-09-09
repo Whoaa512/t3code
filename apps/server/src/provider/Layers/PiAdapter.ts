@@ -472,7 +472,12 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (
 			if (event.type === "interactive_response") {
 				yield* Effect.gen(function* () {
 					const active = context.activeTurn;
-					if (event.message.command === "prompt" && active && !active.agentStarted) {
+					if (
+						event.message.command === "prompt" &&
+						event.message.success === true &&
+						active &&
+						!active.agentStarted
+					) {
 						const isStreaming = yield* refreshNativeIdentity(context);
 						if (!isStreaming) yield* settleTurn(context, "completed");
 					}
