@@ -13,6 +13,32 @@ import {
 } from "./modelOptions";
 
 describe("mobile model options", () => {
+	it("labels Pi models as Pi when the instance has no custom name", () => {
+		const config = {
+			providers: [
+				{
+					instanceId: "pi",
+					driver: "pi",
+					enabled: true,
+					installed: true,
+					auth: { status: "authenticated" },
+					models: [
+						{
+							slug: "anthropic/claude-sonnet",
+							name: "Claude Sonnet",
+							isCustom: false,
+							capabilities: null,
+						},
+					],
+				},
+			],
+		} as unknown as ServerConfig;
+
+		expect(groupByProvider(buildModelOptions(config, null))).toMatchObject([
+			{ providerKey: "pi", providerLabel: "Pi" },
+		]);
+	});
+
   it("groups models by provider and flags legacy entries", () => {
     const config = {
       providers: [

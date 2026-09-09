@@ -4,7 +4,8 @@ import {
   CodexSettings,
   CursorSettings,
   GrokSettings,
-  OpenCodeSettings,
+	OpenCodeSettings,
+	PiSettings,
   ProviderDriverKind,
 } from "@t3tools/contracts";
 import type * as Schema from "effect/Schema";
@@ -15,7 +16,8 @@ import {
   GrokIcon,
   type Icon,
   OpenAI,
-  OpenCodeIcon,
+	OpenCodeIcon,
+	PiAgentIcon,
 } from "../Icons";
 
 type ProviderSettingsSchema = {
@@ -76,12 +78,19 @@ const PROVIDER_CLIENT_DEFINITIONS: readonly ProviderClientDefinition[] = [
     icon: OpenCodeIcon,
     settingsSchema: OpenCodeSettings,
   },
-  {
-    value: ProviderDriverKind.make("antigravity"),
+	{
+		value: ProviderDriverKind.make("antigravity"),
     label: "Antigravity",
     icon: AntigravityIcon,
-    settingsSchema: AntigravitySettings,
-  },
+		settingsSchema: AntigravitySettings,
+	},
+	{
+		value: ProviderDriverKind.make("pi"),
+		label: "Pi",
+		icon: PiAgentIcon,
+		badgeLabel: "Early Access",
+		settingsSchema: PiSettings,
+	},
 ];
 
 const PROVIDER_CLIENT_DEFINITION_BY_VALUE: Partial<

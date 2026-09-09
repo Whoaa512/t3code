@@ -5,8 +5,9 @@ import { ProviderDriverKind, ProviderInstanceId } from "./providerInstance.ts";
 import {
   ClientSettingsSchema,
   ClientSettingsPatch,
-  ClaudeSettings,
-  DEFAULT_SERVER_SETTINGS,
+	ClaudeSettings,
+	DEFAULT_SERVER_SETTINGS,
+	PiSettings,
   resolveProviderInstanceEnabled,
   ServerSettings,
   ServerSettingsPatch,
@@ -19,6 +20,18 @@ const decodeServerSettings = Schema.decodeUnknownSync(ServerSettings);
 const decodeServerSettingsPatch = Schema.decodeUnknownSync(ServerSettingsPatch);
 const encodeServerSettings = Schema.encodeSync(ServerSettings);
 const decodeClaudeSettings = Schema.decodeUnknownSync(ClaudeSettings);
+const decodePiSettings = Schema.decodeUnknownSync(PiSettings);
+
+describe("PiSettings", () => {
+	it("defaults to an explicit opt-in Pi CLI instance", () => {
+		expect(decodePiSettings({})).toEqual({
+			enabled: false,
+			binaryPath: "pi",
+			launchArgs: "",
+			customModels: [],
+		});
+	});
+});
 
 describe("ServerSettings usage price overrides", () => {
   const prices = { inputCostPerMillionTokens: 2, outputCostPerMillionTokens: 8 };

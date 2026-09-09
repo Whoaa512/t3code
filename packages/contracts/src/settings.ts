@@ -841,6 +841,36 @@ export const OpenCodeSettings = makeProviderSettingsSchema(
 );
 export type OpenCodeSettings = typeof OpenCodeSettings.Type;
 
+export const PiSettings = makeProviderSettingsSchema(
+	{
+		enabled: Schema.Boolean.pipe(
+			Schema.withDecodingDefault(Effect.succeed(false)),
+			Schema.annotateKey({ providerSettingsForm: { hidden: true } }),
+		),
+		binaryPath: makeBinaryPathSetting("pi").pipe(
+			Schema.annotateKey({
+				title: "Binary path",
+				description: "Path to the Pi binary used by this instance.",
+				providerSettingsForm: { placeholder: "pi", clearWhenEmpty: "omit" },
+			}),
+		),
+		launchArgs: Schema.String.pipe(
+			Schema.withDecodingDefault(Effect.succeed("")),
+			Schema.annotateKey({
+				title: "Launch arguments",
+				description: "Additional CLI arguments passed to Pi RPC sessions.",
+				providerSettingsForm: { clearWhenEmpty: "omit" },
+			}),
+		),
+		customModels: Schema.Array(CustomModelSetting).pipe(
+			Schema.withDecodingDefault(Effect.succeed([])),
+			Schema.annotateKey({ providerSettingsForm: { hidden: true } }),
+		),
+	},
+	{ order: ["binaryPath", "launchArgs"] },
+);
+export type PiSettings = typeof PiSettings.Type;
+
 /**
  * A read-only quota source outside this environment's provider CLIs. The
  * only kind today is a CLIProxyAPI hub, whose management API reports the
