@@ -74,9 +74,46 @@ export default function t3PiCompatibility(pi) {
       const answers = [];
       for (const question of params.questions) {
         if (question.multiSelect) {
-          const value = await ctx.ui.editor(question.prompt, "");
-          if (value === undefined) return text("User cancelled the questionnaire", { answers, cancelled: true });
-          answers.push({ id: question.id, value, label: value, wasCustom: true });
+		  const selectedIndices = new Set();
+		  const customValues = [];
+		  for (;;) {
+			const optionLabels = question.options.map((option, index) =>
+			  (selectedIndices.has(index) ? "[x] " : "[ ] ") + option.label
+			);
+			const other = "Type something.";
+			const done = "Done selecting";
+			const choices = question.allowOther === false
+			  ? [...optionLabels, done]
+			  : [...optionLabels, other, done];
+			const selected = await ctx.ui.select(question.prompt, choices);
+			if (selected === undefined) return text("User cancelled the questionnaire", { answers, cancelled: true });
+			if (selected === done) {
+			  if (selectedIndices.size === 0 && customValues.length === 0) continue;
+			  break;
+			}
+			if (selected === other) {
+			  const value = await ctx.ui.input(question.prompt);
+			  if (value === undefined) return text("User cancelled the questionnaire", { answers, cancelled: true });
+			  customValues.push(value);
+			  continue;
+			}
+			const index = optionLabels.indexOf(selected);
+			if (index < 0) continue;
+			if (selectedIndices.has(index)) selectedIndices.delete(index);
+			else selectedIndices.add(index);
+		  }
+		  const indices = [...selectedIndices].sort((left, right) => left - right);
+		  const values = indices.map((index) => question.options[index].value).concat(customValues);
+		  const labels = indices.map((index) => question.options[index].label).concat(customValues);
+		  answers.push({
+			id: question.id,
+			value: values.join(", "),
+			label: labels.join(", "),
+			wasCustom: customValues.length > 0,
+			values,
+			labels,
+			indices: indices.map((index) => index + 1),
+		  });
           continue;
         }
         const labels = question.options.map((option) => option.label);
