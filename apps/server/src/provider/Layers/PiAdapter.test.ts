@@ -41,8 +41,8 @@ const dialogs = [
 ];
 const emit = (value) => process.stdout.write(JSON.stringify(value) + "\n");
 const respond = (command, data) => emit({ type: "response", command: command.type, success: true, id: command.id, ...(data ? { data } : {}) });
-const finish = () => {
-  emit({ type: "message_end", message: { role: "assistant", stopReason: "stop" } });
+const finish = (stopReason = "stop", errorMessage) => {
+  emit({ type: "message_end", message: { role: "assistant", stopReason, errorMessage } });
   emit({ type: "agent_end", messages: [] });
   emit({ type: "agent_settled" });
   isStreaming = false;
@@ -59,6 +59,12 @@ const handle = (command) => {
     if (command.message === "events-before-ack") {
       emit({ type: "agent_start" });
       finish();
+      return respond(command);
+    }
+    if (["native-error", "empty-error", "missing-error"].includes(command.message)) {
+      emit({ type: "agent_start" });
+      const errorMessage = command.message === "native-error" ? "Rate limit exceeded. Retry in 30 seconds." : command.message === "empty-error" ? "   " : undefined;
+      finish("error", errorMessage);
       return respond(command);
     }
     respond(command);
@@ -283,6 +289,56 @@ it.layer(testLayer)("PiAdapter fake RPC", (it) => {
 			expect(cancellation[1]).toMatchObject({ id: "cancel-1", cancelled: true });
 		}).pipe(Effect.scoped),
 	);
+
+	for (const [input, errorMessage] of [
+		["native-error", "Rate limit exceeded. Retry in 30 seconds."],
+		["empty-error", "Pi ended the turn with an error."],
+		["missing-error", "Pi ended the turn with an error."],
+	] as const) {
+		it.effect(`reports failed turn details for ${input}`, () =>
+			Effect.gen(function* () {
+				const root = yield* Effect.promise(() =>
+					NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-pi-native-error-")),
+				);
+				const binaryPath = writeFakeCli({
+					directory: root,
+					name: "pi",
+					source: fakePiSource,
+					env: { PI_TEST_LOG: NodePath.join(root, "rpc.jsonl") },
+				});
+				const adapter = yield* makePiAdapter(decodePiSettings({ binaryPath }), {
+					instanceId,
+					environment: { ...process.env },
+					defaultCwd: root,
+					compatibilityExtensionPath: "/tmp/compat.mjs",
+				});
+				const threadId = ThreadId.make("pi-native-error-thread");
+				yield* adapter.startSession({
+					threadId,
+					providerInstanceId: instanceId,
+					runtimeMode: "full-access",
+				});
+				const completed = yield* Deferred.make<ProviderRuntimeEvent>();
+				const fiber = yield* Effect.forkChild(
+					Stream.runForEach(adapter.streamEvents, (event) =>
+						event.type === "turn.completed"
+							? Deferred.succeed(completed, event).pipe(Effect.asVoid)
+							: Effect.void,
+					),
+				);
+				yield* adapter.sendTurn({ threadId, input });
+				expect(yield* Deferred.await(completed)).toMatchObject({
+					type: "turn.completed",
+					payload: { state: "failed", stopReason: "error", errorMessage },
+				});
+				expect((yield* adapter.listSessions())[0]).toMatchObject({
+					status: "error",
+					lastError: errorMessage,
+				});
+				yield* Fiber.interrupt(fiber);
+			}).pipe(Effect.scoped),
+		);
+	}
 
 	it.effect("terminates the turn and session on malformed provider output", () =>
 		Effect.gen(function* () {

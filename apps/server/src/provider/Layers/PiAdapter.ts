@@ -50,6 +50,7 @@ interface ActiveTurn {
 	reasoningStarted: boolean;
 	agentStarted: boolean;
 	stopReason?: string | undefined;
+	errorMessage?: string | undefined;
 }
 
 interface PendingUiRequest {
@@ -446,6 +447,7 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (
 
 			if (message.type === "message_end" && isRecord(message.message)) {
 				active.stopReason = nonEmptyString(message.message.stopReason);
+				active.errorMessage = nonEmptyString(message.message.errorMessage);
 				return;
 			}
 
@@ -456,7 +458,7 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (
 				yield* settleTurn(
 					context,
 					failed ? "failed" : cancelled ? "cancelled" : "completed",
-					failed ? "Pi ended the turn with an error." : undefined,
+					failed ? (active.errorMessage ?? "Pi ended the turn with an error.") : undefined,
 				);
 			}
 		});
