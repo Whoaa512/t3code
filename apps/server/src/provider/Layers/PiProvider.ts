@@ -1,4 +1,9 @@
-import type { CustomModelSetting, PiSettings, ServerProviderModel } from "@t3tools/contracts";
+import type {
+	CustomModelSetting,
+	PiSettings,
+	ServerProviderModel,
+	ServerProviderSlashCommand,
+} from "@t3tools/contracts";
 import { createModelCapabilities } from "@t3tools/shared/model";
 import { resolveSpawnCommand } from "@t3tools/shared/shell";
 import { tokenizeCliArgs } from "@t3tools/shared/cliArgs";
@@ -16,7 +21,7 @@ import {
 	spawnAndCollect,
 	type ServerProviderDraft,
 } from "../providerSnapshot.ts";
-import { makePiRpcProcess, type PiRpcMessage } from "../pi/PiRpc.ts";
+import { makePiRpcProcess, type PiRpcMessage, type PiRpcProcess } from "../pi/PiRpc.ts";
 
 const PRESENTATION = {
 	displayName: "Pi",
@@ -28,6 +33,28 @@ const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "ma
 
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Pi expands `/skill:name`, `/template`, and extension commands itself when
+ * they open the prompt, so every kind is exposed as a plain slash command.
+ */
+export function slashCommandsFromResponse(
+	response: PiRpcMessage,
+): ReadonlyArray<ServerProviderSlashCommand> {
+	if (!isRecord(response.data) || !Array.isArray(response.data.commands)) return [];
+	const seen = new Set<string>();
+	return response.data.commands.flatMap((command) => {
+		if (!isRecord(command) || typeof command.name !== "string") return [];
+		const name = command.name.trim();
+		if (!name || seen.has(name)) return [];
+		seen.add(name);
+		const description =
+			typeof command.description === "string" && command.description.trim()
+				? command.description.trim()
+				: undefined;
+		return [{ name, ...(description ? { description } : {}) }];
+	});
 }
 
 function modelsFromResponse(
@@ -137,7 +164,12 @@ const runVersion = (settings: PiSettings, env: NodeJS.ProcessEnv, cwd: string) =
 		);
 	});
 
-const probeModels = (settings: PiSettings, env: NodeJS.ProcessEnv, cwd: string) =>
+const withProbeRpc = <A, E, R>(
+	settings: PiSettings,
+	env: NodeJS.ProcessEnv,
+	cwd: string,
+	use: (rpc: PiRpcProcess) => Effect.Effect<A, E, R>,
+) =>
 	Effect.scoped(
 		Effect.gen(function* () {
 			const rpc = yield* makePiRpcProcess({
@@ -146,9 +178,25 @@ const probeModels = (settings: PiSettings, env: NodeJS.ProcessEnv, cwd: string) 
 				cwd,
 				env,
 			});
+			const result = yield* use(rpc);
+			yield* rpc.close;
+			return result;
+		}),
+	);
+
+export const probePiSlashCommands = (settings: PiSettings, env: NodeJS.ProcessEnv, cwd: string) =>
+	withProbeRpc(settings, env, cwd, (rpc) =>
+		rpc.request({ type: "get_commands" }).pipe(Effect.map(slashCommandsFromResponse)),
+	);
+
+const probeModels = (settings: PiSettings, env: NodeJS.ProcessEnv, cwd: string) =>
+	withProbeRpc(settings, env, cwd, (rpc) =>
+		Effect.gen(function* () {
 			const state = yield* rpc.request({ type: "get_state" });
 			const available = yield* rpc.request({ type: "get_available_models" });
-			yield* rpc.close;
+			const commands = yield* rpc
+				.request({ type: "get_commands" })
+				.pipe(Effect.orElseSucceed((): PiRpcMessage => ({ type: "response" })));
 			const data = isRecord(state.data) ? state.data : {};
 			const current =
 				isRecord(data.model) &&
@@ -158,7 +206,10 @@ const probeModels = (settings: PiSettings, env: NodeJS.ProcessEnv, cwd: string) 
 					: undefined;
 			const currentThinking =
 				typeof data.thinkingLevel === "string" ? data.thinkingLevel : undefined;
-			return modelsFromResponse(available, current, currentThinking);
+			return {
+				models: modelsFromResponse(available, current, currentThinking),
+				slashCommands: slashCommandsFromResponse(commands),
+			};
 		}),
 	);
 
@@ -233,17 +284,19 @@ export const checkPiProviderStatus = Effect.fn("checkPiProviderStatus")(function
 	const models =
 		Result.isSuccess(discovered) && Option.isSome(discovered.success)
 			? providerModelsFromSettings(
-					discovered.success.value,
+					discovered.success.value.models,
 					settings.customModels,
 					EMPTY_CAPABILITIES,
 				)
 			: fallback;
 	const modelProbeSucceeded = Result.isSuccess(discovered) && Option.isSome(discovered.success);
+	const slashCommands = modelProbeSucceeded ? discovered.success.value.slashCommands : [];
 	return buildServerProvider({
 		presentation: PRESENTATION,
 		enabled: true,
 		checkedAt,
 		models,
+		slashCommands,
 		probe: {
 			installed: true,
 			version,

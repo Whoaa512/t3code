@@ -38,6 +38,12 @@ process.stdin.on("data", (chunk) => {
       { provider: "anthropic", id: "claude-sonnet", name: "Claude Sonnet", reasoning: true, thinkingLevelMap: { minimal: null, xhigh: "xhigh" } },
       { provider: "openai", id: "gpt-fast", name: "GPT Fast", reasoning: false }
     ] });
+    if (request.type === "get_commands") reply(request, { commands: [
+      { name: "fix-tests", description: "Fix failing tests", source: "prompt", location: "project" },
+      { name: "skill:brave-search", description: "Web search", source: "skill", location: "user" },
+      { name: "session-name", source: "extension" },
+      { name: "fix-tests", description: "dupe", source: "prompt", location: "user" }
+    ] });
   }
 });
 `;
@@ -68,6 +74,11 @@ it.layer(NodeServices.layer)("PiProvider", (it) => {
 				status: "ready",
 				auth: { status: "authenticated" },
 			});
+			expect(snapshot.slashCommands).toEqual([
+				{ name: "fix-tests", description: "Fix failing tests" },
+				{ name: "skill:brave-search", description: "Web search" },
+				{ name: "session-name" },
+			]);
 			expect(snapshot.models.map((model) => [model.slug, model.isDefault ?? false])).toEqual([
 				["anthropic/claude-sonnet", true],
 				["openai/gpt-fast", false],
