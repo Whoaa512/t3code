@@ -33,9 +33,9 @@ process.stdin.on("data", (chunk) => {
     buffer = buffer.slice(newline + 1);
     if (!line) continue;
     const request = JSON.parse(line);
-    if (request.type === "get_state") reply(request, { model: { provider: "anthropic", id: "claude-sonnet" } });
+    if (request.type === "get_state") reply(request, { model: { provider: "anthropic", id: "claude-sonnet" }, thinkingLevel: "high" });
     if (request.type === "get_available_models") reply(request, { models: [
-      { provider: "anthropic", id: "claude-sonnet", name: "Claude Sonnet", reasoning: true },
+      { provider: "anthropic", id: "claude-sonnet", name: "Claude Sonnet", reasoning: true, thinkingLevelMap: { minimal: null, xhigh: "xhigh" } },
       { provider: "openai", id: "gpt-fast", name: "GPT Fast", reasoning: false }
     ] });
   }
@@ -43,40 +43,50 @@ process.stdin.on("data", (chunk) => {
 `;
 
 it.layer(NodeServices.layer)("PiProvider", (it) => {
-  it.effect("discovers version, auth, models, defaults, and reasoning options over RPC", () =>
-    Effect.gen(function* () {
-      const root = yield* Effect.promise(() => NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-pi-provider-")));
-      const log = NodePath.join(root, "launches.jsonl");
-      const binaryPath = writeFakeCli({ directory: root, name: "pi", source, env: { PI_TEST_LOG: log } });
-      const snapshot = yield* checkPiProviderStatus(
-        decodePiSettings({ enabled: true, binaryPath, launchArgs: "--name probe" }),
-        { ...process.env },
-        root,
-      );
+	it.effect("discovers version, auth, models, defaults, and reasoning options over RPC", () =>
+		Effect.gen(function* () {
+			const root = yield* Effect.promise(() =>
+				NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-pi-provider-")),
+			);
+			const log = NodePath.join(root, "launches.jsonl");
+			const binaryPath = writeFakeCli({
+				directory: root,
+				name: "pi",
+				source,
+				env: { PI_TEST_LOG: log },
+			});
+			const snapshot = yield* checkPiProviderStatus(
+				decodePiSettings({ enabled: true, binaryPath, launchArgs: "--name probe" }),
+				{ ...process.env },
+				root,
+			);
 
-      expect(snapshot).toMatchObject({
-        displayName: "Pi",
-        installed: true,
-        version: "1.2.3",
-        status: "ready",
-        auth: { status: "authenticated" },
-      });
-      expect(snapshot.models.map((model) => [model.slug, model.isDefault ?? false])).toEqual([
-        ["anthropic/claude-sonnet", true],
-        ["openai/gpt-fast", false],
-      ]);
-      expect(snapshot.models[0]?.capabilities?.optionDescriptors?.[0]).toMatchObject({
-        id: "reasoningEffort",
-        currentValue: "medium",
-      });
-      const launches = (yield* Effect.promise(() => NodeFSP.readFile(log, "utf8")))
-        .trim()
-        .split("\n")
-        .map((line) => JSON.parse(line));
-      expect(launches).toEqual([
-        ["--version"],
-        ["--name", "probe", "--mode", "rpc", "--no-session"],
-      ]);
-    }),
-  );
+			expect(snapshot).toMatchObject({
+				displayName: "Pi",
+				installed: true,
+				version: "1.2.3",
+				status: "ready",
+				auth: { status: "authenticated" },
+			});
+			expect(snapshot.models.map((model) => [model.slug, model.isDefault ?? false])).toEqual([
+				["anthropic/claude-sonnet", true],
+				["openai/gpt-fast", false],
+			]);
+			expect(snapshot.models[0]?.capabilities?.optionDescriptors?.[0]).toMatchObject({
+				id: "reasoningEffort",
+				currentValue: "high",
+			});
+			expect(snapshot.models[0]?.capabilities?.optionDescriptors?.[0]).toMatchObject({
+				options: [{ id: "off" }, { id: "low" }, { id: "medium" }, { id: "high" }, { id: "xhigh" }],
+			});
+			const launches = (yield* Effect.promise(() => NodeFSP.readFile(log, "utf8")))
+				.trim()
+				.split("\n")
+				.map((line) => JSON.parse(line));
+			expect(launches).toEqual([
+				["--version"],
+				["--name", "probe", "--mode", "rpc", "--no-session"],
+			]);
+		}),
+	);
 });
