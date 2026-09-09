@@ -70,6 +70,40 @@ const handle = (command) => {
       finish("error", errorMessage);
       return respond(command);
     }
+    if (command.message === "blocks") {
+      emit({ type: "agent_start" });
+      respond(command);
+      emit({ type: "message_start", message: { role: "assistant" } });
+      emit({ type: "message_update", assistantMessageEvent: { type: "thinking_start", contentIndex: 0 } });
+      emit({ type: "message_update", assistantMessageEvent: { type: "thinking_delta", contentIndex: 0, delta: "hmm" } });
+      emit({ type: "message_update", assistantMessageEvent: { type: "thinking_end", contentIndex: 0, content: "hmm" } });
+      emit({ type: "message_update", assistantMessageEvent: { type: "text_start", contentIndex: 1 } });
+      emit({ type: "message_update", assistantMessageEvent: { type: "text_delta", contentIndex: 1, delta: "first" } });
+      emit({ type: "message_update", assistantMessageEvent: { type: "text_end", contentIndex: 1, content: "first" } });
+      emit({ type: "message_end", message: { role: "assistant", stopReason: "toolUse" } });
+      emit({ type: "tool_execution_start", toolCallId: "tool-1", toolName: "bash", args: { command: "pwd" } });
+      emit({ type: "tool_execution_end", toolCallId: "tool-1", toolName: "bash", result: { content: [{ type: "text", text: "done" }] }, isError: false });
+      emit({ type: "message_start", message: { role: "toolResult" } });
+      emit({ type: "message_end", message: { role: "toolResult" } });
+      emit({ type: "message_start", message: { role: "assistant" } });
+      emit({ type: "message_update", assistantMessageEvent: { type: "text_start", contentIndex: 1 } });
+      emit({ type: "message_update", assistantMessageEvent: { type: "text_delta", contentIndex: 1, delta: "second" } });
+      emit({ type: "message_update", assistantMessageEvent: { type: "text_end", contentIndex: 1, content: "second" } });
+      emit({ type: "message_update", assistantMessageEvent: { type: "text_start", contentIndex: 2 } });
+      emit({ type: "message_update", assistantMessageEvent: { type: "text_end", contentIndex: 2, content: "snapshot-only" } });
+      return finish();
+    }
+    if (command.message === "tool-result-after-error") {
+      emit({ type: "agent_start" });
+      respond(command);
+      emit({ type: "message_start", message: { role: "assistant" } });
+      emit({ type: "message_end", message: { role: "assistant", stopReason: "error", errorMessage: "boom" } });
+      emit({ type: "message_start", message: { role: "toolResult" } });
+      emit({ type: "message_end", message: { role: "toolResult" } });
+      emit({ type: "agent_end", messages: [] });
+      emit({ type: "agent_settled" });
+      return;
+    }
     respond(command);
     isStreaming = true;
     if (command.message === "error") return process.stdout.write("{not-json}\n");
@@ -477,6 +511,124 @@ it.layer(testLayer)("PiAdapter fake RPC", (it) => {
 				status: "ready",
 				resumeCursor: result.resumeCursor,
 			});
+		}).pipe(Effect.scoped),
+	);
+
+	it.effect("streams assistant text and reasoning as per-block items", () =>
+		Effect.gen(function* () {
+			const root = yield* Effect.promise(() =>
+				NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-pi-blocks-")),
+			);
+			const binaryPath = writeFakeCli({
+				directory: root,
+				name: "pi",
+				source: fakePiSource,
+				env: { PI_TEST_LOG: NodePath.join(root, "rpc.jsonl") },
+			});
+			const adapter = yield* makePiAdapter(decodePiSettings({ binaryPath }), {
+				instanceId,
+				environment: { ...process.env },
+				defaultCwd: root,
+				compatibilityExtensionPath: "/tmp/compat.mjs",
+			});
+			const threadId = ThreadId.make("pi-blocks-thread");
+			yield* adapter.startSession({
+				threadId,
+				providerInstanceId: instanceId,
+				runtimeMode: "full-access",
+			});
+			const seen: ProviderRuntimeEvent[] = [];
+			const completed = yield* Deferred.make<void>();
+			const fiber = yield* Effect.forkChild(
+				Stream.runForEach(adapter.streamEvents, (event) => {
+					seen.push(event);
+					return event.type === "turn.completed"
+						? Deferred.succeed(completed, undefined).pipe(Effect.asVoid)
+						: Effect.void;
+				}),
+			);
+			yield* adapter.sendTurn({ threadId, input: "blocks" });
+			yield* Deferred.await(completed);
+			yield* Fiber.interrupt(fiber);
+
+			const deltaItem = (delta: string) =>
+				seen.find((event) => event.type === "content.delta" && event.payload.delta === delta)
+					?.itemId;
+			const indexOf = (predicate: (event: ProviderRuntimeEvent) => boolean) =>
+				seen.findIndex(predicate);
+			const first = deltaItem("first");
+			const second = deltaItem("second");
+			const snapshot = deltaItem("snapshot-only");
+			const reasoning = deltaItem("hmm");
+			expect(first).toBeDefined();
+			expect(second).toBeDefined();
+			expect(snapshot).toBeDefined();
+			expect(new Set([first, second, snapshot, reasoning]).size).toBe(4);
+
+			const completedIndex = (itemId: unknown) =>
+				indexOf((event) => event.type === "item.completed" && event.itemId === itemId);
+			const reasoningCompleted = completedIndex(reasoning);
+			const firstStarted = indexOf(
+				(event) => event.type === "item.started" && event.itemId === first,
+			);
+			const firstCompleted = completedIndex(first);
+			const toolStarted = indexOf(
+				(event) => event.type === "item.started" && event.itemId === "tool-1",
+			);
+			const secondCompleted = completedIndex(second);
+			const snapshotStarted = indexOf(
+				(event) => event.type === "item.started" && event.itemId === snapshot,
+			);
+			const snapshotCompleted = completedIndex(snapshot);
+			const turnCompleted = indexOf((event) => event.type === "turn.completed");
+			expect(reasoningCompleted).toBeGreaterThan(-1);
+			expect(reasoningCompleted).toBeLessThan(firstStarted);
+			expect(firstCompleted).toBeLessThan(toolStarted);
+			expect(toolStarted).toBeLessThan(secondCompleted);
+			expect(secondCompleted).toBeLessThan(snapshotStarted);
+			expect(snapshotStarted).toBeLessThan(snapshotCompleted);
+			expect(snapshotCompleted).toBeLessThan(turnCompleted);
+			expect(seen.filter((event) => event.type === "item.completed")).toHaveLength(5);
+			expect(seen[turnCompleted]).toMatchObject({ payload: { state: "completed" } });
+		}).pipe(Effect.scoped),
+	);
+
+	it.effect("keeps the assistant stop reason when a tool result message ends", () =>
+		Effect.gen(function* () {
+			const root = yield* Effect.promise(() =>
+				NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-pi-toolresult-")),
+			);
+			const binaryPath = writeFakeCli({
+				directory: root,
+				name: "pi",
+				source: fakePiSource,
+				env: { PI_TEST_LOG: NodePath.join(root, "rpc.jsonl") },
+			});
+			const adapter = yield* makePiAdapter(decodePiSettings({ binaryPath }), {
+				instanceId,
+				environment: { ...process.env },
+				defaultCwd: root,
+				compatibilityExtensionPath: "/tmp/compat.mjs",
+			});
+			const threadId = ThreadId.make("pi-toolresult-thread");
+			yield* adapter.startSession({
+				threadId,
+				providerInstanceId: instanceId,
+				runtimeMode: "full-access",
+			});
+			const completed = yield* Deferred.make<ProviderRuntimeEvent>();
+			const fiber = yield* Effect.forkChild(
+				Stream.runForEach(adapter.streamEvents, (event) =>
+					event.type === "turn.completed"
+						? Deferred.succeed(completed, event).pipe(Effect.asVoid)
+						: Effect.void,
+				),
+			);
+			yield* adapter.sendTurn({ threadId, input: "tool-result-after-error" });
+			expect(yield* Deferred.await(completed)).toMatchObject({
+				payload: { state: "failed", stopReason: "error", errorMessage: "boom" },
+			});
+			yield* Fiber.interrupt(fiber);
 		}).pipe(Effect.scoped),
 	);
 

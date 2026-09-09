@@ -42,12 +42,18 @@ interface PiResumeCursor {
 	readonly sessionFile?: string | undefined;
 }
 
+type BlockItemType = "assistant_message" | "reasoning";
+
+interface ContentBlock {
+	readonly itemId: RuntimeItemId;
+	readonly itemType: BlockItemType;
+	started: boolean;
+}
+
 interface ActiveTurn {
 	readonly turnId: TurnId;
-	readonly assistantItemId: RuntimeItemId;
-	readonly reasoningItemId: RuntimeItemId;
-	assistantStarted: boolean;
-	reasoningStarted: boolean;
+	readonly blocks: Map<string, ContentBlock>;
+	assistantMessageOrdinal: number;
 	agentStarted: boolean;
 	stopReason?: string | undefined;
 	errorMessage?: string | undefined;
@@ -181,17 +187,83 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (
 		return yield* new ProviderAdapterSessionNotFoundError({ provider: PROVIDER, threadId });
 	});
 
-	const completeItem = (
-		context: PiSessionContext,
-		itemId: RuntimeItemId,
-		itemType: "assistant_message" | "reasoning",
-	) =>
+	const completeBlock = (context: PiSessionContext, active: ActiveTurn, block: ContentBlock) =>
 		emit({
 			type: "item.completed",
 			threadId: context.threadId,
-			turnId: context.activeTurn?.turnId,
-			itemId,
-			payload: { itemType, status: "completed" },
+			turnId: active.turnId,
+			itemId: block.itemId,
+			payload: { itemType: block.itemType, status: "completed" },
+		});
+
+	const blockFor = (active: ActiveTurn, itemType: BlockItemType, contentIndex: unknown) => {
+		const key = `${active.assistantMessageOrdinal}:${typeof contentIndex === "number" ? contentIndex : "?"}`;
+		const existing = active.blocks.get(key);
+		if (existing) return { key, block: existing };
+		const block: ContentBlock = {
+			itemId: RuntimeItemId.make(`${active.turnId}:${key}`),
+			itemType,
+			started: false,
+		};
+		active.blocks.set(key, block);
+		return { key, block };
+	};
+
+	const appendBlockDelta = (
+		context: PiSessionContext,
+		active: ActiveTurn,
+		block: ContentBlock,
+		delta: string,
+	) =>
+		Effect.gen(function* () {
+			if (!block.started) {
+				block.started = true;
+				yield* emit({
+					type: "item.started",
+					threadId: context.threadId,
+					turnId: active.turnId,
+					itemId: block.itemId,
+					payload: { itemType: block.itemType, status: "inProgress" },
+				});
+			}
+			yield* emit({
+				type: "content.delta",
+				threadId: context.threadId,
+				turnId: active.turnId,
+				itemId: block.itemId,
+				payload: {
+					streamKind: block.itemType === "reasoning" ? "reasoning_text" : "assistant_text",
+					delta,
+				},
+			});
+		});
+
+	const handleAssistantEvent = (
+		context: PiSessionContext,
+		active: ActiveTurn,
+		update: Record<string, unknown>,
+	) =>
+		Effect.gen(function* () {
+			const type = update.type;
+			if (typeof type !== "string") return;
+			const itemType: BlockItemType | undefined = type.startsWith("text_")
+				? "assistant_message"
+				: type.startsWith("thinking_")
+					? "reasoning"
+					: undefined;
+			if (!itemType) return;
+			const { key, block } = blockFor(active, itemType, update.contentIndex);
+			if (type.endsWith("_start")) return;
+			if (type.endsWith("_delta")) {
+				const delta = typeof update.delta === "string" ? update.delta : "";
+				if (delta) yield* appendBlockDelta(context, active, block, delta);
+				return;
+			}
+			if (!type.endsWith("_end")) return;
+			const snapshot = typeof update.content === "string" ? update.content : "";
+			if (!block.started && snapshot) yield* appendBlockDelta(context, active, block, snapshot);
+			active.blocks.delete(key);
+			if (block.started) yield* completeBlock(context, active, block);
 		});
 
 	const settleTurn = (
@@ -202,10 +274,10 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (
 		Effect.gen(function* () {
 			const active = context.activeTurn;
 			if (!active) return;
-			if (active.assistantStarted)
-				yield* completeItem(context, active.assistantItemId, "assistant_message");
-			if (active.reasoningStarted)
-				yield* completeItem(context, active.reasoningItemId, "reasoning");
+			for (const block of active.blocks.values()) {
+				if (block.started) yield* completeBlock(context, active, block);
+			}
+			active.blocks.clear();
 			context.turns.push({ id: active.turnId, items: [] });
 			context.activeTurn = undefined;
 			context.session = {
@@ -344,47 +416,13 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (
 				return;
 			}
 
+			if (message.type === "message_start" && isRecord(message.message)) {
+				if (message.message.role === "assistant") active.assistantMessageOrdinal += 1;
+				return;
+			}
+
 			if (message.type === "message_update" && isRecord(message.assistantMessageEvent)) {
-				const update = message.assistantMessageEvent;
-				const delta = typeof update.delta === "string" ? update.delta : "";
-				if (update.type === "text_delta" && delta) {
-					if (!active.assistantStarted) {
-						active.assistantStarted = true;
-						yield* emit({
-							type: "item.started",
-							threadId: context.threadId,
-							turnId: active.turnId,
-							itemId: active.assistantItemId,
-							payload: { itemType: "assistant_message", status: "inProgress" },
-						});
-					}
-					yield* emit({
-						type: "content.delta",
-						threadId: context.threadId,
-						turnId: active.turnId,
-						itemId: active.assistantItemId,
-						payload: { streamKind: "assistant_text", delta },
-					});
-				}
-				if (update.type === "thinking_delta" && delta) {
-					if (!active.reasoningStarted) {
-						active.reasoningStarted = true;
-						yield* emit({
-							type: "item.started",
-							threadId: context.threadId,
-							turnId: active.turnId,
-							itemId: active.reasoningItemId,
-							payload: { itemType: "reasoning", status: "inProgress" },
-						});
-					}
-					yield* emit({
-						type: "content.delta",
-						threadId: context.threadId,
-						turnId: active.turnId,
-						itemId: active.reasoningItemId,
-						payload: { streamKind: "reasoning_text", delta },
-					});
-				}
+				yield* handleAssistantEvent(context, active, message.assistantMessageEvent);
 				return;
 			}
 
@@ -445,7 +483,11 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (
 				return;
 			}
 
-			if (message.type === "message_end" && isRecord(message.message)) {
+			if (
+				message.type === "message_end" &&
+				isRecord(message.message) &&
+				message.message.role === "assistant"
+			) {
 				active.stopReason = nonEmptyString(message.message.stopReason);
 				active.errorMessage = nonEmptyString(message.message.errorMessage);
 				return;
@@ -663,10 +705,8 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (
 			const turnId = TurnId.make(id);
 			context.activeTurn = {
 				turnId,
-				assistantItemId: RuntimeItemId.make(`${id}:assistant`),
-				reasoningItemId: RuntimeItemId.make(`${id}:reasoning`),
-				assistantStarted: false,
-				reasoningStarted: false,
+				blocks: new Map(),
+				assistantMessageOrdinal: 0,
 				agentStarted: false,
 			};
 			context.session = {
