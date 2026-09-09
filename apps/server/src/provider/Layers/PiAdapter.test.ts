@@ -10,7 +10,7 @@ import {
 	PiSettings,
 	ProviderInstanceId,
 	ThreadId,
-	type ProviderRuntimeEvent,
+	ProviderRuntimeEvent,
 } from "@t3tools/contracts";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -132,6 +132,27 @@ const handle = (command) => {
       emit({ type: "message_end", message: { role: "assistant", stopReason: "stop", usage: { input: 10, output: 40, cacheRead: 500, cacheWrite: 0, totalTokens: 550 } } });
       emit({ type: "agent_end", messages: [] });
       return emit({ type: "agent_settled" });
+    }
+    if (command.message === "subagent") {
+      emit({ type: "agent_start" });
+      respond(command);
+      const args = { tasks: [{ agent: "scout", task: "Map the repo" }, { agent: "critic", task: "Review it" }] };
+      const running = (agent, task, text) => ({ agent, agentSource: "user", task, exitCode: -1, messages: text ? [{ role: "assistant", content: [{ type: "text", text }] }] : [], stderr: "", usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, cost: 0, contextTokens: 0, turns: 2 } });
+      emit({ type: "message_start", message: { role: "assistant" } });
+      emit({ type: "message_update", assistantMessageEvent: { type: "toolcall_end", contentIndex: 0, toolCall: { type: "toolCall", id: "sub-1", name: "subagent", arguments: args } } });
+      emit({ type: "message_end", message: { role: "assistant", stopReason: "toolUse" } });
+      emit({ type: "tool_execution_start", toolCallId: "sub-1", toolName: "subagent", args });
+      emit({ type: "tool_execution_update", toolCallId: "sub-1", toolName: "subagent", partialResult: { content: [{ type: "text", text: "running" }], details: { mode: "parallel", results: [running("scout", "Map the repo", "found 3 modules"), running("critic", "Review it")] } } });
+      emit({ type: "tool_execution_update", toolCallId: "sub-1", toolName: "subagent", partialResult: { content: [{ type: "text", text: "running" }], details: { mode: "parallel", results: [running("scout", "Map the repo", "found 3 modules"), running("critic", "Review it")] } } });
+      emit({ type: "tool_execution_update", toolCallId: "sub-1", toolName: "subagent", partialResult: { content: [], details: "not-an-object" } });
+      emit({ type: "tool_execution_end", toolCallId: "sub-1", toolName: "subagent", result: { content: [{ type: "text", text: "done" }], details: { mode: "parallel", results: [{ ...running("scout", "Map the repo", "final report"), exitCode: 0, stopReason: "stop" }, { ...running("critic", "Review it"), exitCode: 1, stopReason: "error" }] } }, isError: false });
+      return finish();
+    }
+    if (command.message === "subagent-abort") {
+      emit({ type: "agent_start" });
+      respond(command);
+      emit({ type: "tool_execution_start", toolCallId: "sub-1", toolName: "subagent", args: { agent: "scout", task: "Map the repo" } });
+      return finish("aborted");
     }
     if (command.message === "tool-abort") {
       emit({ type: "agent_start" });
@@ -804,6 +825,72 @@ it.layer(testLayer)("PiAdapter fake RPC", (it) => {
 			const bash = seen.filter((event) => event.itemId === "bash-1");
 			expect(bash.map((event) => event.type)).toEqual(["item.started", "item.completed"]);
 			expect(bash[1]).toMatchObject({ payload: { status: "failed" } });
+			expect(seen.at(-1)).toMatchObject({
+				type: "turn.completed",
+				payload: { state: "cancelled" },
+			});
+		}).pipe(Effect.scoped),
+	);
+
+	it.effect("surfaces subagent members as tasks with deduplicated progress", () =>
+		Effect.gen(function* () {
+			const { seen } = yield* runTurn("subagent");
+			const decode = Schema.decodeUnknownSync(ProviderRuntimeEvent);
+			const tasks = seen.filter((event) => event.type.startsWith("task."));
+			for (const event of tasks) decode(event);
+
+			const parent = seen.filter((event) => event.itemId === "sub-1");
+			expect(parent[0]).toMatchObject({
+				type: "item.started",
+				payload: { itemType: "collab_agent_tool_call", title: "Subagent task" },
+			});
+			expect(parent.at(-1)).toMatchObject({
+				type: "item.completed",
+				payload: { status: "completed" },
+			});
+
+			const started = tasks.filter((event) => event.type === "task.started");
+			expect(started).toHaveLength(2);
+			expect(started[0]).toMatchObject({
+				payload: {
+					taskId: "sub-1:0",
+					taskType: "subagent",
+					toolUseId: "sub-1",
+					title: "scout",
+					description: "Map the repo",
+					agentIndex: 0,
+				},
+			});
+			expect(started[1]).toMatchObject({
+				payload: { taskId: "sub-1:1", title: "critic", agentIndex: 1 },
+			});
+			expect(seen.indexOf(started[0]!)).toBeLessThan(
+				seen.findIndex((event) => event.type === "item.updated" && event.itemId === "sub-1"),
+			);
+
+			const progress = tasks.filter((event) => event.type === "task.progress");
+			expect(progress.map((event) => event.payload)).toMatchObject([
+				{ taskId: "sub-1:0", description: "found 3 modules" },
+				{ taskId: "sub-1:1", description: "2 turns" },
+			]);
+
+			const completed = tasks.filter((event) => event.type === "task.completed");
+			expect(completed.map((event) => event.payload)).toMatchObject([
+				{ taskId: "sub-1:0", status: "completed", summary: "final report" },
+				{ taskId: "sub-1:1", status: "failed" },
+			]);
+			expect(seen.indexOf(completed[1]!)).toBeLessThan(seen.indexOf(parent.at(-1)!));
+		}).pipe(Effect.scoped),
+	);
+
+	it.effect("stops open subagent tasks when the turn is aborted", () =>
+		Effect.gen(function* () {
+			const { seen } = yield* runTurn("subagent-abort");
+			const tasks = seen.filter((event) => event.type.startsWith("task."));
+			expect(tasks.map((event) => [event.type, event.payload])).toMatchObject([
+				["task.started", { taskId: "sub-1:0", title: "scout", agentIndex: 0 }],
+				["task.completed", { taskId: "sub-1:0", status: "stopped" }],
+			]);
 			expect(seen.at(-1)).toMatchObject({
 				type: "turn.completed",
 				payload: { state: "cancelled" },

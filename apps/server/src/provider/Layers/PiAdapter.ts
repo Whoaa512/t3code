@@ -8,6 +8,7 @@ import {
 	ProviderItemId,
 	RuntimeItemId,
 	RuntimeRequestId,
+	RuntimeTaskId,
 	TurnId,
 	type ThreadId,
 	type ThreadTokenUsageSnapshot,
@@ -51,7 +52,17 @@ interface ContentBlock {
 	started: boolean;
 }
 
-type ToolItemType = "command_execution" | "file_change" | "dynamic_tool_call";
+type ToolItemType =
+	| "command_execution"
+	| "file_change"
+	| "dynamic_tool_call"
+	| "collab_agent_tool_call";
+
+interface SubagentTaskState {
+	readonly taskId: RuntimeTaskId;
+	lastDescription?: string | undefined;
+	done: boolean;
+}
 
 interface ToolState {
 	readonly itemType: ToolItemType;
@@ -60,6 +71,7 @@ interface ToolState {
 	args: Record<string, unknown>;
 	started: boolean;
 	lastOutput?: string | undefined;
+	tasks?: Map<number, SubagentTaskState> | undefined;
 }
 
 interface ActiveTurn {
@@ -161,10 +173,13 @@ function textFromToolResult(value: unknown): string {
 
 const MAX_TOOL_OUTPUT_CHARS = 4000;
 const MAX_TOOL_INPUT_SUMMARY_CHARS = 200;
+const MAX_SUBAGENT_SUMMARY_CHARS = 300;
+const SUBAGENT_TOOL = "subagent";
 
 function toolItemType(name: string): ToolItemType {
 	if (name === "bash") return "command_execution";
 	if (name === "write" || name === "edit") return "file_change";
+	if (name === SUBAGENT_TOOL) return "collab_agent_tool_call";
 	return "dynamic_tool_call";
 }
 
@@ -172,11 +187,62 @@ function titleForTool(name: string): string {
 	if (name === "bash") return "Command run";
 	if (name === "write" || name === "edit") return "File change";
 	if (name === "read") return "Read file";
+	if (name === SUBAGENT_TOOL) return "Subagent task";
 	return name;
 }
 
 function truncate(text: string, max: number): string {
 	return text.length > max ? `${text.slice(0, max)}…` : text;
+}
+
+interface SubagentMember {
+	readonly agent: string;
+	readonly task: string | undefined;
+}
+
+/** Members declared by the subagent tool's args: single `{agent, task}`, `tasks[]`, or `chain[]`. */
+function subagentMembers(args: Record<string, unknown>): ReadonlyArray<SubagentMember> {
+	const list = Array.isArray(args.tasks)
+		? args.tasks
+		: Array.isArray(args.chain)
+			? args.chain
+			: [args];
+	return list.flatMap((entry) => {
+		if (!isRecord(entry)) return [];
+		const agent = nonEmptyString(entry.agent);
+		return agent ? [{ agent, task: nonEmptyString(entry.task) }] : [];
+	});
+}
+
+function subagentResults(value: unknown): ReadonlyArray<Record<string, unknown>> {
+	if (!isRecord(value) || !isRecord(value.details) || !Array.isArray(value.details.results)) {
+		return [];
+	}
+	return value.details.results.filter(isRecord);
+}
+
+/** Bounded progress line: last assistant text block, else a turn count. Never forwards messages. */
+function subagentProgress(result: Record<string, unknown>): string | undefined {
+	const messages = Array.isArray(result.messages) ? result.messages : [];
+	for (let i = messages.length - 1; i >= 0; i--) {
+		const message = messages[i];
+		if (!isRecord(message) || message.role !== "assistant" || !Array.isArray(message.content)) {
+			continue;
+		}
+		for (let j = message.content.length - 1; j >= 0; j--) {
+			const block = message.content[j];
+			if (!isRecord(block) || block.type !== "text") continue;
+			const text = nonEmptyString(block.text);
+			if (text) return truncate(text, MAX_SUBAGENT_SUMMARY_CHARS);
+		}
+	}
+	const turns = isRecord(result.usage) ? result.usage.turns : undefined;
+	return typeof turns === "number" && turns > 0 ? `${turns} turns` : undefined;
+}
+
+function subagentFailed(result: Record<string, unknown> | undefined): boolean {
+	if (!result) return true;
+	return result.exitCode !== 0 || result.stopReason === "error" || result.stopReason === "aborted";
 }
 
 function toolInputSummary(name: string, args: Record<string, unknown>): string | undefined {
@@ -321,6 +387,119 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (
 		return tool;
 	};
 
+	const subagentTask = (
+		context: PiSessionContext,
+		active: ActiveTurn,
+		toolCallId: string,
+		tool: ToolState,
+		index: number,
+		member: SubagentMember,
+	) =>
+		Effect.gen(function* () {
+			tool.tasks ??= new Map();
+			const existing = tool.tasks.get(index);
+			if (existing) return existing;
+			const task: SubagentTaskState = {
+				taskId: RuntimeTaskId.make(`${toolCallId}:${index}`),
+				done: false,
+			};
+			tool.tasks.set(index, task);
+			yield* emit({
+				type: "task.started",
+				threadId: context.threadId,
+				turnId: active.turnId,
+				payload: {
+					taskId: task.taskId,
+					taskType: SUBAGENT_TOOL,
+					toolUseId: toolCallId,
+					title: member.agent,
+					agentIndex: index,
+					...(member.task
+						? { description: truncate(member.task, MAX_SUBAGENT_SUMMARY_CHARS) }
+						: {}),
+				},
+			});
+			return task;
+		});
+
+	const startSubagentTasks = (
+		context: PiSessionContext,
+		active: ActiveTurn,
+		toolCallId: string,
+		tool: ToolState,
+	) =>
+		Effect.forEach(
+			tool.toolName === SUBAGENT_TOOL ? subagentMembers(tool.args) : [],
+			(member, index) => subagentTask(context, active, toolCallId, tool, index, member),
+			{ discard: true },
+		);
+
+	const progressSubagentTasks = (
+		context: PiSessionContext,
+		active: ActiveTurn,
+		toolCallId: string,
+		tool: ToolState,
+		partialResult: unknown,
+	) =>
+		Effect.forEach(
+			subagentResults(partialResult),
+			(result, index) =>
+				Effect.gen(function* () {
+					const task = yield* subagentTask(context, active, toolCallId, tool, index, {
+						agent: nonEmptyString(result.agent) ?? `agent ${index}`,
+						task: nonEmptyString(result.task),
+					});
+					const description = subagentProgress(result);
+					if (task.done || !description || description === task.lastDescription) return;
+					task.lastDescription = description;
+					yield* emit({
+						type: "task.progress",
+						threadId: context.threadId,
+						turnId: active.turnId,
+						payload: {
+							taskId: task.taskId,
+							description,
+							taskType: SUBAGENT_TOOL,
+							toolUseId: toolCallId,
+							agentIndex: index,
+						},
+					});
+				}),
+			{ discard: true },
+		);
+
+	const completeSubagentTasks = (
+		context: PiSessionContext,
+		active: ActiveTurn,
+		toolCallId: string,
+		tool: ToolState,
+		result: unknown,
+	) =>
+		Effect.gen(function* () {
+			if (!tool.tasks) return;
+			const results = subagentResults(result);
+			for (const [index, task] of tool.tasks) {
+				if (task.done) continue;
+				task.done = true;
+				const member = results[index];
+				const summary = member ? subagentProgress(member) : undefined;
+				yield* emit({
+					type: "task.completed",
+					threadId: context.threadId,
+					turnId: active.turnId,
+					payload: {
+						taskId: task.taskId,
+						status:
+							result === undefined ? "stopped" : subagentFailed(member) ? "failed" : "completed",
+						taskType: SUBAGENT_TOOL,
+						toolUseId: toolCallId,
+						agentIndex: index,
+						...(summary ? { summary } : {}),
+					},
+				});
+			}
+		});
+
 	const startTool = (
 		context: PiSessionContext,
 		active: ActiveTurn,
@@ -344,6 +523,7 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (
 					...(detail ? { detail } : {}),
 				},
 			});
+			yield* startSubagentTasks(context, active, toolCallId, tool);
 		});
 
 	const updateTool = (
@@ -353,18 +533,21 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (
 		tool: ToolState,
 		detail: string | undefined,
 	) =>
-		emit({
-			type: "item.updated",
-			threadId: context.threadId,
-			turnId: active.turnId,
-			itemId: RuntimeItemId.make(toolCallId),
-			payload: {
-				itemType: tool.itemType,
-				status: "inProgress",
-				title: tool.title,
-				data: toolData(tool),
-				...(detail ? { detail } : {}),
-			},
+		Effect.gen(function* () {
+			yield* emit({
+				type: "item.updated",
+				threadId: context.threadId,
+				turnId: active.turnId,
+				itemId: RuntimeItemId.make(toolCallId),
+				payload: {
+					itemType: tool.itemType,
+					status: "inProgress",
+					title: tool.title,
+					data: toolData(tool),
+					...(detail ? { detail } : {}),
+				},
+			});
+			yield* startSubagentTasks(context, active, toolCallId, tool);
 		});
 
 	const completeTool = (
@@ -374,9 +557,11 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (
 		tool: ToolState,
 		status: "completed" | "failed",
 		detail?: string,
+		result?: unknown,
 	) =>
 		Effect.gen(function* () {
 			active.tools.delete(toolCallId);
+			yield* completeSubagentTasks(context, active, toolCallId, tool, result);
 			yield* emit({
 				type: "item.completed",
 				threadId: context.threadId,
@@ -668,6 +853,7 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (
 				if (!toolCallId) return;
 				const tool = active.tools.get(toolCallId);
 				if (!tool?.started) return;
+				yield* progressSubagentTasks(context, active, toolCallId, tool, message.partialResult);
 				const text = truncate(textFromToolResult(message.partialResult), MAX_TOOL_OUTPUT_CHARS);
 				if (!text || text === tool.lastOutput) return;
 				tool.lastOutput = text;
@@ -687,6 +873,7 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (
 					tool,
 					message.isError === true ? "failed" : "completed",
 					truncate(textFromToolResult(message.result), MAX_TOOL_OUTPUT_CHARS),
+					message.result ?? {},
 				);
 				return;
 			}
