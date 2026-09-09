@@ -50,9 +50,21 @@ interface ContentBlock {
 	started: boolean;
 }
 
+type ToolItemType = "command_execution" | "file_change" | "dynamic_tool_call";
+
+interface ToolState {
+	readonly itemType: ToolItemType;
+	readonly title: string;
+	readonly toolName: string;
+	args: Record<string, unknown>;
+	started: boolean;
+	lastOutput?: string | undefined;
+}
+
 interface ActiveTurn {
 	readonly turnId: TurnId;
 	readonly blocks: Map<string, ContentBlock>;
+	readonly tools: Map<string, ToolState>;
 	assistantMessageOrdinal: number;
 	agentStarted: boolean;
 	stopReason?: string | undefined;
@@ -115,10 +127,35 @@ function textFromToolResult(value: unknown): string {
 		.join("\n");
 }
 
-function toolItemType(name: string): "command_execution" | "file_change" | "dynamic_tool_call" {
+const MAX_TOOL_OUTPUT_CHARS = 4000;
+const MAX_TOOL_INPUT_SUMMARY_CHARS = 200;
+
+function toolItemType(name: string): ToolItemType {
 	if (name === "bash") return "command_execution";
 	if (name === "write" || name === "edit") return "file_change";
 	return "dynamic_tool_call";
+}
+
+function titleForTool(name: string): string {
+	if (name === "bash") return "Command run";
+	if (name === "write" || name === "edit") return "File change";
+	if (name === "read") return "Read file";
+	return name;
+}
+
+function truncate(text: string, max: number): string {
+	return text.length > max ? `${text.slice(0, max)}…` : text;
+}
+
+function toolInputSummary(name: string, args: Record<string, unknown>): string | undefined {
+	if (name === "bash") return nonEmptyString(args.command);
+	if (name === "read" || name === "write" || name === "edit") return nonEmptyString(args.path);
+	if (Object.keys(args).length === 0) return undefined;
+	return truncate(JSON.stringify(args), MAX_TOOL_INPUT_SUMMARY_CHARS);
+}
+
+function toolData(tool: ToolState) {
+	return { toolName: tool.toolName, item: { input: tool.args } };
 }
 
 export function piProcessEnvironment(environment: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
@@ -238,6 +275,98 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (
 			});
 		});
 
+	const toolFor = (active: ActiveTurn, toolCallId: string, toolName: string) => {
+		const existing = active.tools.get(toolCallId);
+		if (existing) return existing;
+		const tool: ToolState = {
+			itemType: toolItemType(toolName),
+			title: titleForTool(toolName),
+			toolName,
+			args: {},
+			started: false,
+		};
+		active.tools.set(toolCallId, tool);
+		return tool;
+	};
+
+	const startTool = (
+		context: PiSessionContext,
+		active: ActiveTurn,
+		toolCallId: string,
+		tool: ToolState,
+	) =>
+		Effect.gen(function* () {
+			tool.started = true;
+			const detail = toolInputSummary(tool.toolName, tool.args);
+			yield* emit({
+				type: "item.started",
+				threadId: context.threadId,
+				turnId: active.turnId,
+				itemId: RuntimeItemId.make(toolCallId),
+				providerRefs: { providerItemId: ProviderItemId.make(toolCallId) },
+				payload: {
+					itemType: tool.itemType,
+					status: "inProgress",
+					title: tool.title,
+					data: toolData(tool),
+					...(detail ? { detail } : {}),
+				},
+			});
+		});
+
+	const updateTool = (
+		context: PiSessionContext,
+		active: ActiveTurn,
+		toolCallId: string,
+		tool: ToolState,
+		detail: string | undefined,
+	) =>
+		emit({
+			type: "item.updated",
+			threadId: context.threadId,
+			turnId: active.turnId,
+			itemId: RuntimeItemId.make(toolCallId),
+			payload: {
+				itemType: tool.itemType,
+				status: "inProgress",
+				title: tool.title,
+				data: toolData(tool),
+				...(detail ? { detail } : {}),
+			},
+		});
+
+	const completeTool = (
+		context: PiSessionContext,
+		active: ActiveTurn,
+		toolCallId: string,
+		tool: ToolState,
+		status: "completed" | "failed",
+		detail?: string,
+	) =>
+		Effect.gen(function* () {
+			active.tools.delete(toolCallId);
+			yield* emit({
+				type: "item.completed",
+				threadId: context.threadId,
+				turnId: active.turnId,
+				itemId: RuntimeItemId.make(toolCallId),
+				payload: {
+					itemType: tool.itemType,
+					status,
+					title: tool.title,
+					data: toolData(tool),
+					...(detail ? { detail } : {}),
+				},
+			});
+		});
+
+	const failOpenTools = (context: PiSessionContext, active: ActiveTurn) =>
+		Effect.forEach(
+			[...active.tools.entries()],
+			([toolCallId, tool]) => completeTool(context, active, toolCallId, tool, "failed"),
+			{ discard: true },
+		);
+
 	const handleAssistantEvent = (
 		context: PiSessionContext,
 		active: ActiveTurn,
@@ -278,6 +407,7 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (
 				if (block.started) yield* completeBlock(context, active, block);
 			}
 			active.blocks.clear();
+			yield* failOpenTools(context, active);
 			context.turns.push({ id: active.turnId, items: [] });
 			context.activeTurn = undefined;
 			context.session = {
@@ -428,58 +558,48 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (
 
 			if (message.type === "tool_execution_start") {
 				const toolCallId = nonEmptyString(message.toolCallId);
-				const toolName = nonEmptyString(message.toolName) ?? "tool";
 				if (!toolCallId) return;
-				yield* emit({
-					type: "item.started",
-					threadId: context.threadId,
-					turnId: active.turnId,
-					itemId: RuntimeItemId.make(toolCallId),
-					providerRefs: { providerItemId: ProviderItemId.make(toolCallId) },
-					payload: {
-						itemType: toolItemType(toolName),
-						status: "inProgress",
-						title: toolName,
-						...(message.args !== undefined ? { data: message.args } : {}),
-					},
-				});
+				const tool = toolFor(active, toolCallId, nonEmptyString(message.toolName) ?? "tool");
+				if (isRecord(message.args)) tool.args = message.args;
+				if (tool.started) {
+					yield* updateTool(
+						context,
+						active,
+						toolCallId,
+						tool,
+						toolInputSummary(tool.toolName, tool.args),
+					);
+					return;
+				}
+				yield* startTool(context, active, toolCallId, tool);
 				return;
 			}
 
 			if (message.type === "tool_execution_update") {
 				const toolCallId = nonEmptyString(message.toolCallId);
-				const text = textFromToolResult(message.partialResult);
-				if (!toolCallId || !text) return;
-				yield* emit({
-					type: "item.updated",
-					threadId: context.threadId,
-					turnId: active.turnId,
-					itemId: RuntimeItemId.make(toolCallId),
-					payload: {
-						itemType: toolItemType(nonEmptyString(message.toolName) ?? "tool"),
-						status: "inProgress",
-						detail: text,
-					},
-				});
+				if (!toolCallId) return;
+				const tool = active.tools.get(toolCallId);
+				if (!tool?.started) return;
+				const text = truncate(textFromToolResult(message.partialResult), MAX_TOOL_OUTPUT_CHARS);
+				if (!text || text === tool.lastOutput) return;
+				tool.lastOutput = text;
+				yield* updateTool(context, active, toolCallId, tool, text);
 				return;
 			}
 
 			if (message.type === "tool_execution_end") {
 				const toolCallId = nonEmptyString(message.toolCallId);
 				if (!toolCallId) return;
-				const failed = message.isError === true;
-				const detail = textFromToolResult(message.result);
-				yield* emit({
-					type: "item.completed",
-					threadId: context.threadId,
-					turnId: active.turnId,
-					itemId: RuntimeItemId.make(toolCallId),
-					payload: {
-						itemType: toolItemType(nonEmptyString(message.toolName) ?? "tool"),
-						status: failed ? "failed" : "completed",
-						...(detail ? { detail } : {}),
-					},
-				});
+				const tool = toolFor(active, toolCallId, nonEmptyString(message.toolName) ?? "tool");
+				if (!tool.started) yield* startTool(context, active, toolCallId, tool);
+				yield* completeTool(
+					context,
+					active,
+					toolCallId,
+					tool,
+					message.isError === true ? "failed" : "completed",
+					truncate(textFromToolResult(message.result), MAX_TOOL_OUTPUT_CHARS),
+				);
 				return;
 			}
 
@@ -706,6 +826,7 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (
 			context.activeTurn = {
 				turnId,
 				blocks: new Map(),
+				tools: new Map(),
 				assistantMessageOrdinal: 0,
 				agentStarted: false,
 			};
@@ -744,6 +865,7 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (
 			yield* context.rpc.request({ type: "clear_queue" }).pipe(Effect.ignore);
 			yield* cancelPendingUi(context);
 			yield* context.rpc.request({ type: "abort" }).pipe(Effect.ignore);
+			yield* failOpenTools(context, active);
 			yield* emit({
 				type: "turn.aborted",
 				threadId,

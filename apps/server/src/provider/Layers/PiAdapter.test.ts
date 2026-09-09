@@ -93,6 +93,23 @@ const handle = (command) => {
       emit({ type: "message_update", assistantMessageEvent: { type: "text_end", contentIndex: 2, content: "snapshot-only" } });
       return finish();
     }
+    if (command.message === "tool-parity") {
+      emit({ type: "agent_start" });
+      respond(command);
+      emit({ type: "tool_execution_start", toolCallId: "bash-1", toolName: "bash", args: { command: "ls -la" } });
+      emit({ type: "tool_execution_update", toolCallId: "bash-1", toolName: "bash", partialResult: { content: [{ type: "text", text: "total 48" }] } });
+      emit({ type: "tool_execution_update", toolCallId: "bash-1", toolName: "bash", partialResult: { content: [{ type: "text", text: "total 48" }] } });
+      emit({ type: "tool_execution_end", toolCallId: "bash-1", toolName: "bash", result: { content: [{ type: "text", text: "total 48\nfoo" }] }, isError: false });
+      emit({ type: "tool_execution_start", toolCallId: "edit-1", toolName: "edit", args: { path: "src/a.ts", oldText: "a", newText: "b" } });
+      emit({ type: "tool_execution_end", toolCallId: "edit-1", toolName: "edit", result: { content: [{ type: "text", text: "ok" }] }, isError: false });
+      return finish();
+    }
+    if (command.message === "tool-abort") {
+      emit({ type: "agent_start" });
+      respond(command);
+      emit({ type: "tool_execution_start", toolCallId: "bash-1", toolName: "bash", args: { command: "sleep 99" } });
+      return finish("aborted");
+    }
     if (command.message === "tool-result-after-error") {
       emit({ type: "agent_start" });
       respond(command);
@@ -140,6 +157,45 @@ process.stdin.on("data", (chunk) => {
 `;
 
 const testLayer = NodeServices.layer;
+
+const runTurn = (input: string) =>
+	Effect.gen(function* () {
+		const root = yield* Effect.promise(() =>
+			NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), `t3-pi-${input}-`)),
+		);
+		const binaryPath = writeFakeCli({
+			directory: root,
+			name: "pi",
+			source: fakePiSource,
+			env: { PI_TEST_LOG: NodePath.join(root, "rpc.jsonl") },
+		});
+		const adapter = yield* makePiAdapter(decodePiSettings({ binaryPath }), {
+			instanceId,
+			environment: { ...process.env },
+			defaultCwd: root,
+			compatibilityExtensionPath: "/tmp/compat.mjs",
+		});
+		const threadId = ThreadId.make(`pi-${input}-thread`);
+		yield* adapter.startSession({
+			threadId,
+			providerInstanceId: instanceId,
+			runtimeMode: "full-access",
+		});
+		const seen: ProviderRuntimeEvent[] = [];
+		const completed = yield* Deferred.make<void>();
+		const fiber = yield* Effect.forkChild(
+			Stream.runForEach(adapter.streamEvents, (event) => {
+				seen.push(event);
+				return event.type === "turn.completed"
+					? Deferred.succeed(completed, undefined).pipe(Effect.asVoid)
+					: Effect.void;
+			}),
+		);
+		yield* adapter.sendTurn({ threadId, input });
+		yield* Deferred.await(completed);
+		yield* Fiber.interrupt(fiber);
+		return { adapter, threadId, seen };
+	});
 
 it.layer(testLayer)("PiAdapter fake RPC", (it) => {
 	it.effect("streams tools through settlement and round-trips semantic dialogs", () =>
@@ -590,6 +646,58 @@ it.layer(testLayer)("PiAdapter fake RPC", (it) => {
 			expect(snapshotCompleted).toBeLessThan(turnCompleted);
 			expect(seen.filter((event) => event.type === "item.completed")).toHaveLength(5);
 			expect(seen[turnCompleted]).toMatchObject({ payload: { state: "completed" } });
+		}).pipe(Effect.scoped),
+	);
+
+	it.effect("presents tools with Claude-parity titles, data, and deduplicated output", () =>
+		Effect.gen(function* () {
+			const { adapter, threadId, seen } = yield* runTurn("tool-parity");
+			const forItem = (itemId: string) => seen.filter((event) => event.itemId === itemId);
+
+			const bash = forItem("bash-1");
+			expect(bash.map((event) => event.type)).toEqual([
+				"item.started",
+				"item.updated",
+				"item.completed",
+			]);
+			const bashData = { toolName: "bash", item: { input: { command: "ls -la" } } };
+			expect(bash[0]).toMatchObject({
+				payload: {
+					itemType: "command_execution",
+					title: "Command run",
+					detail: "ls -la",
+					data: bashData,
+				},
+			});
+			expect(bash[1]).toMatchObject({ payload: { detail: "total 48", data: bashData } });
+			expect(bash[2]).toMatchObject({
+				payload: { status: "completed", detail: "total 48\nfoo", data: bashData },
+			});
+
+			const edit = forItem("edit-1");
+			expect(edit.map((event) => event.type)).toEqual(["item.started", "item.completed"]);
+			expect(edit[0]).toMatchObject({
+				payload: {
+					itemType: "file_change",
+					title: "File change",
+					detail: "src/a.ts",
+					data: { toolName: "edit", item: { input: { path: "src/a.ts" } } },
+				},
+			});
+			yield* adapter.stopSession(threadId);
+		}).pipe(Effect.scoped),
+	);
+
+	it.effect("fails open tool rows when the turn is aborted mid-tool", () =>
+		Effect.gen(function* () {
+			const { seen } = yield* runTurn("tool-abort");
+			const bash = seen.filter((event) => event.itemId === "bash-1");
+			expect(bash.map((event) => event.type)).toEqual(["item.started", "item.completed"]);
+			expect(bash[1]).toMatchObject({ payload: { status: "failed" } });
+			expect(seen.at(-1)).toMatchObject({
+				type: "turn.completed",
+				payload: { state: "cancelled" },
+			});
 		}).pipe(Effect.scoped),
 	);
 
