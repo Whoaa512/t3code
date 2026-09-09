@@ -10,6 +10,7 @@ import {
 	RuntimeRequestId,
 	TurnId,
 	type ThreadId,
+	type ThreadTokenUsageSnapshot,
 } from "@t3tools/contracts";
 import { tokenizeCliArgs } from "@t3tools/shared/cliArgs";
 import { getModelSelectionStringOptionValue } from "@t3tools/shared/model";
@@ -76,6 +77,12 @@ interface PendingUiRequest {
 	readonly method: "select" | "confirm" | "input" | "editor";
 }
 
+interface PiMessageUsage {
+	readonly input: number;
+	readonly cachedInput: number;
+	readonly output: number;
+}
+
 interface PiSessionContext {
 	readonly threadId: ThreadId;
 	readonly scope: Scope.Scope;
@@ -85,6 +92,8 @@ interface PiSessionContext {
 	session: ProviderSession;
 	activeTurn?: ActiveTurn | undefined;
 	stopped: boolean;
+	contextWindow?: number | undefined;
+	lifetimeTokens: number;
 }
 
 export interface PiAdapterOptions {
@@ -108,6 +117,29 @@ function resumeCursor(value: unknown): PiResumeCursor | undefined {
 	const sessionFile = nonEmptyString(value.sessionFile);
 	if (!sessionId) return undefined;
 	return { schemaVersion: 1, sessionId, ...(sessionFile ? { sessionFile } : {}) };
+}
+
+function nonNegativeInt(value: unknown): number {
+	return typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.floor(value) : 0;
+}
+
+function modelContextWindow(model: unknown): number | undefined {
+	if (!isRecord(model)) return undefined;
+	const contextWindow = nonNegativeInt(model.contextWindow);
+	return contextWindow > 0 ? contextWindow : undefined;
+}
+
+/**
+ * Pi reports `input` excluding cache traffic; everything the model read this
+ * call is input + cacheRead + cacheWrite, and only cacheRead was served cached.
+ */
+function messageUsage(value: unknown): PiMessageUsage | undefined {
+	if (!isRecord(value)) return undefined;
+	const cacheRead = nonNegativeInt(value.cacheRead);
+	const input = nonNegativeInt(value.input) + cacheRead + nonNegativeInt(value.cacheWrite);
+	const output = nonNegativeInt(value.output);
+	if (input + output === 0) return undefined;
+	return { input, cachedInput: cacheRead, output };
 }
 
 function piModelParts(model: string): { provider: string; modelId: string } | undefined {
@@ -421,6 +453,35 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (
 			if (block.started) yield* completeBlock(context, active, block);
 		});
 
+	const reportTokenUsage = (context: PiSessionContext, active: ActiveTurn, usage: unknown) =>
+		Effect.gen(function* () {
+			const last = messageUsage(usage);
+			if (!last) return;
+			const usedTokens = last.input + last.output;
+			context.lifetimeTokens += usedTokens;
+			const snapshot: ThreadTokenUsageSnapshot = {
+				usedTokens,
+				...(context.lifetimeTokens > usedTokens
+					? { totalProcessedTokens: context.lifetimeTokens }
+					: {}),
+				...(context.contextWindow ? { maxTokens: context.contextWindow } : {}),
+				inputTokens: last.input,
+				cachedInputTokens: last.cachedInput,
+				outputTokens: last.output,
+				lastUsedTokens: usedTokens,
+				lastInputTokens: last.input,
+				lastCachedInputTokens: last.cachedInput,
+				lastOutputTokens: last.output,
+				compactsAutomatically: true,
+			};
+			yield* emit({
+				type: "thread.token-usage.updated",
+				threadId: context.threadId,
+				turnId: active.turnId,
+				payload: { usage: snapshot },
+			});
+		});
+
 	const settleTurn = (
 		context: PiSessionContext,
 		state: "completed" | "failed" | "cancelled",
@@ -483,6 +544,7 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (
 			});
 		}
 		const sessionFile = nonEmptyString(data.sessionFile);
+		context.contextWindow = modelContextWindow(data.model) ?? context.contextWindow;
 		context.session = {
 			...context.session,
 			resumeCursor: {
@@ -636,6 +698,7 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (
 			) {
 				active.stopReason = nonEmptyString(message.message.stopReason);
 				active.errorMessage = nonEmptyString(message.message.errorMessage);
+				yield* reportTokenUsage(context, active, message.message.usage);
 				return;
 			}
 
@@ -780,6 +843,8 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (
 				pendingUi: new Map(),
 				session,
 				stopped: false,
+				contextWindow: modelContextWindow(data.model),
+				lifetimeTokens: 0,
 			};
 			sessions.set(input.threadId, context);
 			yield* Stream.runForEach(rpc.events, (event) => handleProcessEvent(context, event)).pipe(
@@ -842,7 +907,8 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (
 						issue: "Pi model ids must use the provider/model format.",
 					});
 				}
-				yield* context.rpc.request({ type: "set_model", ...model });
+				const response = yield* context.rpc.request({ type: "set_model", ...model });
+				context.contextWindow = modelContextWindow(response.data) ?? context.contextWindow;
 				context.session = { ...context.session, model: selectedModel };
 			}
 			const thinking = getModelSelectionStringOptionValue(input.modelSelection, "reasoningEffort");

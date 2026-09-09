@@ -49,7 +49,7 @@ const finish = (stopReason = "stop", errorMessage) => {
 };
 const handle = (command) => {
   appendFileSync(log, JSON.stringify(command) + "\n");
-  if (command.type === "get_state") return respond(command, { sessionId, sessionFile, isStreaming, model: { provider: "anthropic", id: "claude-sonnet" } });
+  if (command.type === "get_state") return respond(command, { sessionId, sessionFile, isStreaming, model: { provider: "anthropic", id: "claude-sonnet", contextWindow: 200000 } });
   if (command.type === "prompt") {
     if (command.message === "preflight-error") {
       return emit({ type: "response", command: command.type, success: false, id: command.id, error: "Preflight rejected: missing API key." });
@@ -116,6 +116,22 @@ const handle = (command) => {
       emit({ type: "tool_execution_update", toolCallId: "bash-1", toolName: "bash", partialResult: { content: [{ type: "text", text: "total 48" }] } });
       emit({ type: "tool_execution_end", toolCallId: "bash-1", toolName: "bash", result: { content: [{ type: "text", text: "total 48" }] }, isError: false });
       return finish();
+    }
+    if (command.message === "usage") {
+      emit({ type: "agent_start" });
+      respond(command);
+      emit({ type: "message_start", message: { role: "assistant" } });
+      emit({ type: "message_end", message: { role: "assistant", stopReason: "toolUse", usage: { input: 100, output: 20, cacheRead: 300, cacheWrite: 50, totalTokens: 470 } } });
+      emit({ type: "message_start", message: { role: "assistant" } });
+      emit({ type: "message_end", message: { role: "assistant", stopReason: "toolUse", usage: { input: 100, output: 20, cacheRead: 300, cacheWrite: 50, totalTokens: 470 } } });
+      emit({ type: "message_start", message: { role: "assistant" } });
+      emit({ type: "message_end", message: { role: "assistant", stopReason: "toolUse", usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 } } });
+      emit({ type: "message_start", message: { role: "assistant" } });
+      emit({ type: "message_end", message: { role: "assistant", stopReason: "toolUse" } });
+      emit({ type: "message_start", message: { role: "assistant" } });
+      emit({ type: "message_end", message: { role: "assistant", stopReason: "stop", usage: { input: 10, output: 40, cacheRead: 500, cacheWrite: 0, totalTokens: 550 } } });
+      emit({ type: "agent_end", messages: [] });
+      return emit({ type: "agent_settled" });
     }
     if (command.message === "tool-abort") {
       emit({ type: "agent_start" });
@@ -729,6 +745,56 @@ it.layer(testLayer)("PiAdapter fake RPC", (it) => {
 			expect(bash.at(-1)).toMatchObject({
 				payload: { status: "completed", detail: "total 48" },
 			});
+		}).pipe(Effect.scoped),
+	);
+
+	it.effect("reports context occupancy per assistant message and lifetime totals", () =>
+		Effect.gen(function* () {
+			const { seen } = yield* runTurn("usage");
+			const usage = seen.flatMap((event) =>
+				event.type === "thread.token-usage.updated" ? [event.payload.usage] : [],
+			);
+			expect(usage).toEqual([
+				{
+					usedTokens: 470,
+					maxTokens: 200000,
+					inputTokens: 450,
+					cachedInputTokens: 300,
+					outputTokens: 20,
+					lastUsedTokens: 470,
+					lastInputTokens: 450,
+					lastCachedInputTokens: 300,
+					lastOutputTokens: 20,
+					compactsAutomatically: true,
+				},
+				{
+					usedTokens: 470,
+					totalProcessedTokens: 940,
+					maxTokens: 200000,
+					inputTokens: 450,
+					cachedInputTokens: 300,
+					outputTokens: 20,
+					lastUsedTokens: 470,
+					lastInputTokens: 450,
+					lastCachedInputTokens: 300,
+					lastOutputTokens: 20,
+					compactsAutomatically: true,
+				},
+				{
+					usedTokens: 550,
+					totalProcessedTokens: 1490,
+					maxTokens: 200000,
+					inputTokens: 510,
+					cachedInputTokens: 500,
+					outputTokens: 40,
+					lastUsedTokens: 550,
+					lastInputTokens: 510,
+					lastCachedInputTokens: 500,
+					lastOutputTokens: 40,
+					compactsAutomatically: true,
+				},
+			]);
+			expect(seen.at(-1)).toMatchObject({ type: "turn.completed" });
 		}).pipe(Effect.scoped),
 	);
 
