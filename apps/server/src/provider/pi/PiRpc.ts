@@ -1,6 +1,7 @@
 import { resolveSpawnCommand } from "@t3tools/shared/shell";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
@@ -198,7 +199,17 @@ export const makePiRpcProcess = Effect.fn("makePiRpcProcess")(function* (options
       yield* send({ ...command, id }).pipe(
         Effect.tapError(() => Effect.sync(() => pending.delete(id))),
       );
-      const response = yield* Deferred.await(deferred);
+      const responseResult = yield* Deferred.await(deferred).pipe(Effect.timeoutOption("30 seconds"));
+      if (Option.isNone(responseResult)) {
+        pending.delete(id);
+        yield* child.kill({ forceKillAfter: "1 second" }).pipe(Effect.ignore);
+        return yield* new ProviderAdapterRequestError({
+          provider: "pi",
+          method: typeof command.type === "string" ? command.type : "rpc",
+          detail: "Pi RPC request timed out.",
+        });
+      }
+      const response = responseResult.value;
       if (response.success !== false) return response;
       return yield* new ProviderAdapterRequestError({
         provider: "pi",
