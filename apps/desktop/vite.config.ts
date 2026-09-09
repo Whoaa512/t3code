@@ -2,13 +2,16 @@ import "vite-plus/test/config";
 import { defineConfig } from "vite-plus";
 
 import { loadRepoEnv } from "../../scripts/lib/public-config.ts";
+import { resolveDesktopLocalBuildMetadata } from "../../scripts/lib/desktop-local-build.ts";
 
 const repoEnv = loadRepoEnv();
+const localBuildMetadata = resolveDesktopLocalBuildMetadata(repoEnv);
 const shouldLaunchElectronAfterPack = process.env.T3CODE_DESKTOP_DEV === "1";
 const publicConfigDefine = {
   __T3CODE_BUILD_CLERK_PUBLISHABLE_KEY__: JSON.stringify(
     repoEnv.T3CODE_CLERK_PUBLISHABLE_KEY?.trim() ?? "",
   ),
+  __T3CODE_DESKTOP_LOCAL_BUILD_METADATA__: JSON.stringify(localBuildMetadata),
 };
 
 export default defineConfig({

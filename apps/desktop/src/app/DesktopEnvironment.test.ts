@@ -149,6 +149,36 @@ describe("DesktopEnvironment", () => {
     }),
   );
 
+  it.effect("bakes local build isolation over ambient desktop configuration", () =>
+    Effect.gen(function* () {
+      const environment = yield* makeEnvironment(
+        {
+          isPackaged: true,
+          localBuildMetadata: {
+            productName: "T3 Code (Pi Dogfood)",
+            appId: "com.t3tools.t3code.pi-dogfood",
+            protocolScheme: "t3code-pi-dogfood",
+            userDataDirName: "t3code-pi-dogfood",
+            t3HomeDirName: ".t3-pi-dogfood-desktop",
+          },
+        },
+        {
+          T3CODE_HOME: "/Users/alice/.t3",
+          T3CODE_DESKTOP_APP_USER_MODEL_ID: "com.t3tools.t3code",
+        },
+      );
+
+      assert.equal(environment.displayName, "T3 Code (Pi Dogfood)");
+      assert.equal(environment.appUserModelId, "com.t3tools.t3code.pi-dogfood");
+      assert.equal(environment.protocolScheme, "t3code-pi-dogfood");
+      assert.equal(environment.userDataDirName, "t3code-pi-dogfood");
+      assert.equal(environment.legacyUserDataDirName, "t3code-pi-dogfood");
+      assert.equal(environment.baseDir, "/Users/alice/.t3-pi-dogfood-desktop");
+      assert.equal(environment.stateDir, "/Users/alice/.t3-pi-dogfood-desktop/userdata");
+      assert.isTrue(environment.disableAutoUpdate);
+    }),
+  );
+
   it.effect("uses a configured app user model id override", () =>
     Effect.gen(function* () {
       const environment = yield* makeEnvironment(

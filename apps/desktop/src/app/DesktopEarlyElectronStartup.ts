@@ -14,12 +14,17 @@ import {
   resolveDesktopStateDir,
   type JoinPath,
 } from "./DesktopStatePaths.ts";
+import {
+  desktopLocalBuildMetadata,
+  type DesktopLocalBuildMetadata,
+} from "./DesktopBuildMetadata.ts";
 
 interface EarlyDesktopSettingsInput {
   readonly env: NodeJS.ProcessEnv;
   readonly homeDirectory: string;
   readonly joinPath: JoinPath;
   readonly readFileString: (path: string) => string;
+  readonly localBuildMetadata?: DesktopLocalBuildMetadata;
 }
 
 type EarlyLinuxElectronOptionsInput = EarlyDesktopSettingsInput;
@@ -31,8 +36,15 @@ export interface EarlyLinuxElectronOptions {
   readonly passwordStore: LinuxPasswordStoreSwitch | null;
 }
 
-export const resolveLinuxDesktopEntryName = (isDevelopment: boolean): string =>
-  isDevelopment ? "com.t3tools.T3Code.Development.desktop" : "com.t3tools.T3Code.desktop";
+export const resolveLinuxDesktopEntryName = (
+  isDevelopment: boolean,
+  localBuildMetadata = desktopLocalBuildMetadata,
+): string =>
+  localBuildMetadata
+    ? `${localBuildMetadata.appId}.desktop`
+    : isDevelopment
+      ? "com.t3tools.T3Code.Development.desktop"
+      : "com.t3tools.T3Code.desktop";
 
 const trimNonEmpty = (value: string | undefined): string | null => {
   const trimmed = value?.trim();
@@ -53,8 +65,12 @@ function resolveEarlyDesktopSettingsPath(input: {
   readonly env: NodeJS.ProcessEnv;
   readonly homeDirectory: string;
   readonly joinPath: JoinPath;
+  readonly localBuildMetadata?: DesktopLocalBuildMetadata;
 }): string {
-  const t3Home = Option.fromUndefinedOr(input.env.T3CODE_HOME);
+  const localBuildMetadata = input.localBuildMetadata ?? desktopLocalBuildMetadata;
+  const t3Home = localBuildMetadata
+    ? Option.some(input.joinPath(input.homeDirectory, localBuildMetadata.t3HomeDirName))
+    : Option.fromUndefinedOr(input.env.T3CODE_HOME);
   const baseDir = resolveDesktopBaseDir({
     homeDirectory: input.homeDirectory,
     joinPath: input.joinPath,
@@ -86,10 +102,11 @@ export function resolveEarlyLinuxElectronOptions(
 ): EarlyLinuxElectronOptions {
   const preference = resolveEarlyLinuxPasswordStorePreference(input);
   const isDevelopment = isDevelopmentEnvironment(input.env);
+  const localBuildMetadata = input.localBuildMetadata ?? desktopLocalBuildMetadata;
   return {
     isDevelopment,
-    linuxWmClass: isDevelopment ? "t3code-dev" : "t3code",
-    linuxDesktopEntryName: resolveLinuxDesktopEntryName(isDevelopment),
+    linuxWmClass: localBuildMetadata?.userDataDirName ?? (isDevelopment ? "t3code-dev" : "t3code"),
+    linuxDesktopEntryName: resolveLinuxDesktopEntryName(isDevelopment, localBuildMetadata),
     passwordStore: resolveLinuxPasswordStoreSwitch({
       preference,
       env: input.env,

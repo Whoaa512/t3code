@@ -7,13 +7,29 @@ import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 
 import * as Electron from "electron";
+import {
+  desktopLocalBuildMetadata,
+  type DesktopLocalBuildMetadata,
+} from "../app/DesktopBuildMetadata.ts";
 
 export const DESKTOP_HOST = "app";
 const DESKTOP_PRODUCTION_SCHEME = "t3code";
 const DESKTOP_DEVELOPMENT_SCHEME = "t3code-dev";
 
-export function getDesktopScheme(isDevelopment: boolean): string {
+export function getDesktopScheme(
+  isDevelopment: boolean,
+  localBuildMetadata = desktopLocalBuildMetadata,
+): string {
+  if (localBuildMetadata) return localBuildMetadata.protocolScheme;
   return isDevelopment ? DESKTOP_DEVELOPMENT_SCHEME : DESKTOP_PRODUCTION_SCHEME;
+}
+
+export function getDesktopSchemes(
+  localBuildMetadata: DesktopLocalBuildMetadata | undefined = desktopLocalBuildMetadata,
+): readonly string[] {
+  return localBuildMetadata
+    ? [localBuildMetadata.protocolScheme]
+    : [DESKTOP_PRODUCTION_SCHEME, DESKTOP_DEVELOPMENT_SCHEME];
 }
 
 function getDesktopOrigin(isDevelopment: boolean): string {
@@ -110,9 +126,9 @@ function withContentSecurityPolicy(response: Response, policy: string): Response
  * Must run synchronously during process bootstrap, before Electron emits `ready`.
  */
 function registerDesktopSchemePrivilegesSync(): void {
-  Electron.protocol.registerSchemesAsPrivileged([
-    {
-      scheme: DESKTOP_PRODUCTION_SCHEME,
+  Electron.protocol.registerSchemesAsPrivileged(
+    getDesktopSchemes().map((scheme) => ({
+      scheme,
       privileges: {
         standard: true,
         secure: true,
@@ -120,18 +136,8 @@ function registerDesktopSchemePrivilegesSync(): void {
         corsEnabled: true,
         stream: true,
       },
-    },
-    {
-      scheme: DESKTOP_DEVELOPMENT_SCHEME,
-      privileges: {
-        standard: true,
-        secure: true,
-        supportFetchAPI: true,
-        corsEnabled: true,
-        stream: true,
-      },
-    },
-  ]);
+    })),
+  );
 }
 
 const registerDesktopSchemePrivileges = Effect.sync(registerDesktopSchemePrivilegesSync).pipe(

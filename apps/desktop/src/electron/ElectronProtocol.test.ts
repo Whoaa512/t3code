@@ -23,6 +23,19 @@ describe("ElectronProtocol", () => {
     unhandleMock.mockReset();
   });
 
+  it("registers only the local build protocol when configured", () => {
+    assert.deepEqual(
+      ElectronProtocol.getDesktopSchemes({
+        productName: "T3 Code (Pi Dogfood)",
+        appId: "com.t3tools.t3code.pi-dogfood",
+        protocolScheme: "t3code-pi-dogfood",
+        userDataDirName: "t3code-pi-dogfood",
+        t3HomeDirName: ".t3-pi-dogfood-desktop",
+      }),
+      ["t3code-pi-dogfood"],
+    );
+  });
+
   it.effect("proxies the stable renderer origin to the current app server", () =>
     Effect.gen(function* () {
       let handler: ((request: Request) => Promise<Response>) | undefined;

@@ -343,7 +343,7 @@ export const make = Effect.gen(function* () {
         isPackaged: environment.isPackaged,
         platform: environment.platform,
         appImage: Option.getOrUndefined(config.appImagePath),
-        disabledByEnv: config.disableAutoUpdate,
+        disabledByEnv: environment.disableAutoUpdate,
         hasUpdateFeedConfig: hasFeedConfig,
       }),
     );

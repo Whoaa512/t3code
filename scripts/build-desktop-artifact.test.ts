@@ -1816,6 +1816,39 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
     }).pipe(Effect.provide(ConfigProvider.layer(ConfigProvider.fromEnv({ env: {} })))),
   );
 
+  it.effect("uses only the configured identity for a local macOS build", () =>
+    Effect.gen(function* () {
+      const localBuildMetadata = {
+        productName: "T3 Code (Pi Dogfood)",
+        appId: "com.t3tools.t3code.pi-dogfood",
+        protocolScheme: "t3code-pi-dogfood",
+        userDataDirName: "t3code-pi-dogfood",
+        t3HomeDirName: ".t3-pi-dogfood-desktop",
+      };
+      const config = yield* createBuildConfig(
+        "mac",
+        "dir",
+        "1.2.3",
+        false,
+        false,
+        undefined,
+        undefined,
+        false,
+        "arm64",
+        localBuildMetadata,
+      );
+
+      assert.equal(config.appId, localBuildMetadata.appId);
+      assert.equal(config.productName, localBuildMetadata.productName);
+      assert.deepStrictEqual((config.mac as Record<string, unknown>).protocols, [
+        {
+          name: localBuildMetadata.productName,
+          schemes: [localBuildMetadata.protocolScheme],
+        },
+      ]);
+    }).pipe(Effect.provide(ConfigProvider.layer(ConfigProvider.fromEnv({ env: {} })))),
+  );
+
   it.effect("uses the nightly DMG background for nightly macOS builds", () =>
     Effect.gen(function* () {
       const config = yield* createBuildConfig(

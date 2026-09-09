@@ -120,4 +120,27 @@ describe("DesktopEarlyElectronStartup", () => {
 
     assert.equal(preference, "gnome-libsecret");
   });
+
+  it("uses baked local state instead of ambient T3CODE_HOME", () => {
+    const localBuildMetadata = {
+      productName: "T3 Code (Pi Dogfood)",
+      appId: "com.t3tools.t3code.pi-dogfood",
+      protocolScheme: "t3code-pi-dogfood",
+      userDataDirName: "t3code-pi-dogfood",
+      t3HomeDirName: ".t3-pi-dogfood-desktop",
+    };
+    const options = resolveEarlyLinuxElectronOptions({
+      env: { T3CODE_HOME: "/home/user/.t3" },
+      homeDirectory: "/home/user",
+      joinPath,
+      localBuildMetadata,
+      readFileString: (path) => {
+        assert.equal(path, "/home/user/.t3-pi-dogfood-desktop/userdata/desktop-settings.json");
+        return "{}";
+      },
+    });
+
+    assert.equal(options.linuxWmClass, "t3code-pi-dogfood");
+    assert.equal(options.linuxDesktopEntryName, "com.t3tools.t3code.pi-dogfood.desktop");
+  });
 });
