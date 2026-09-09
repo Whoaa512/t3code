@@ -219,7 +219,10 @@ it.layer(testLayer)("PiAdapter fake RPC", (it) => {
 				env: { PI_TEST_LOG: log },
 			});
 			const adapter = yield* makePiAdapter(
-				decodePiSettings({ binaryPath, launchArgs: "--name dogfood" }),
+				decodePiSettings({
+					binaryPath,
+					launchArgs: "-e /tmp/user-extension.mjs --name dogfood",
+				}),
 				{
 					instanceId,
 					environment: { ...process.env },
@@ -262,6 +265,8 @@ it.layer(testLayer)("PiAdapter fake RPC", (it) => {
 				"rpc",
 				"-e",
 				"/tmp/compat.mjs",
+				"-e",
+				"/tmp/user-extension.mjs",
 				"--name",
 				"dogfood",
 				"--session",
