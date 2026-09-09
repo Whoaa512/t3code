@@ -375,6 +375,32 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (
 		Effect.gen(function* () {
 			const type = update.type;
 			if (typeof type !== "string") return;
+			if (type === "toolcall_start") {
+				const toolCallId = nonEmptyString(update.id);
+				if (!toolCallId) return;
+				const tool = toolFor(active, toolCallId, nonEmptyString(update.toolName) ?? "tool");
+				if (!tool.started) yield* startTool(context, active, toolCallId, tool);
+				return;
+			}
+			if (type === "toolcall_end") {
+				const call = isRecord(update.toolCall) ? update.toolCall : {};
+				const toolCallId = nonEmptyString(call.id);
+				if (!toolCallId) return;
+				const tool = toolFor(active, toolCallId, nonEmptyString(call.name) ?? "tool");
+				if (isRecord(call.arguments)) tool.args = call.arguments;
+				if (!tool.started) {
+					yield* startTool(context, active, toolCallId, tool);
+					return;
+				}
+				yield* updateTool(
+					context,
+					active,
+					toolCallId,
+					tool,
+					toolInputSummary(tool.toolName, tool.args),
+				);
+				return;
+			}
 			const itemType: BlockItemType | undefined = type.startsWith("text_")
 				? "assistant_message"
 				: type.startsWith("thinking_")

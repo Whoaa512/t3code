@@ -104,6 +104,19 @@ const handle = (command) => {
       emit({ type: "tool_execution_end", toolCallId: "edit-1", toolName: "edit", result: { content: [{ type: "text", text: "ok" }] }, isError: false });
       return finish();
     }
+    if (command.message === "tool-compose") {
+      emit({ type: "agent_start" });
+      respond(command);
+      emit({ type: "message_start", message: { role: "assistant" } });
+      emit({ type: "message_update", assistantMessageEvent: { type: "toolcall_start", contentIndex: 0, id: "bash-1", toolName: "bash" } });
+      emit({ type: "message_update", assistantMessageEvent: { type: "toolcall_delta", contentIndex: 0, id: "bash-1", delta: '{"command":' } });
+      emit({ type: "message_update", assistantMessageEvent: { type: "toolcall_end", contentIndex: 0, toolCall: { type: "toolCall", id: "bash-1", name: "bash", arguments: { command: "ls -la" } } } });
+      emit({ type: "message_end", message: { role: "assistant", stopReason: "toolUse" } });
+      emit({ type: "tool_execution_start", toolCallId: "bash-1", toolName: "bash", args: { command: "ls -la" } });
+      emit({ type: "tool_execution_update", toolCallId: "bash-1", toolName: "bash", partialResult: { content: [{ type: "text", text: "total 48" }] } });
+      emit({ type: "tool_execution_end", toolCallId: "bash-1", toolName: "bash", result: { content: [{ type: "text", text: "total 48" }] }, isError: false });
+      return finish();
+    }
     if (command.message === "tool-abort") {
       emit({ type: "agent_start" });
       respond(command);
@@ -685,6 +698,37 @@ it.layer(testLayer)("PiAdapter fake RPC", (it) => {
 				},
 			});
 			yield* adapter.stopSession(threadId);
+		}).pipe(Effect.scoped),
+	);
+
+	it.effect("starts the tool row while the model composes the call", () =>
+		Effect.gen(function* () {
+			const { seen } = yield* runTurn("tool-compose");
+			const bash = seen.filter((event) => event.itemId === "bash-1");
+			const types = bash.map((event) => event.type);
+			expect(types[0]).toBe("item.started");
+			expect(types.filter((type) => type === "item.started")).toHaveLength(1);
+			expect(types.at(-1)).toBe("item.completed");
+			expect(bash[0]).toMatchObject({
+				payload: {
+					itemType: "command_execution",
+					title: "Command run",
+					data: { toolName: "bash", item: { input: {} } },
+				},
+			});
+			expect(bash[0]?.payload).not.toHaveProperty("detail");
+			expect(bash[1]).toMatchObject({
+				type: "item.updated",
+				payload: { detail: "ls -la", data: { item: { input: { command: "ls -la" } } } },
+			});
+			const toolcallEndIndex = seen.indexOf(bash[1]!);
+			const messageEndIndex = seen.findIndex(
+				(event) => event.type === "item.updated" && event.payload.detail === "total 48",
+			);
+			expect(toolcallEndIndex).toBeLessThan(messageEndIndex);
+			expect(bash.at(-1)).toMatchObject({
+				payload: { status: "completed", detail: "total 48" },
+			});
 		}).pipe(Effect.scoped),
 	);
 
