@@ -132,17 +132,25 @@ export const makePiRpcProcess = Effect.fn("makePiRpcProcess")(function* (options
 		}
 	>();
 	let nextRequestId = 0;
+	let terminalDetail: string | undefined;
 
 	const failPending = (detail: string) =>
-		Effect.forEach(
-			[...pending.values()],
-			({ deferred }) =>
-				Deferred.fail(
-					deferred,
-					new ProviderAdapterRequestError({ provider: "pi", method: "rpc", detail }),
+		Effect.sync(() => {
+			terminalDetail = detail;
+		}).pipe(
+			Effect.andThen(
+				Effect.forEach(
+					[...pending.values()],
+					({ deferred }) =>
+						Deferred.fail(
+							deferred,
+							new ProviderAdapterRequestError({ provider: "pi", method: "rpc", detail }),
+						),
+					{ discard: true },
 				),
-			{ discard: true },
-		).pipe(Effect.tap(() => Effect.sync(() => pending.clear())));
+			),
+			Effect.tap(() => Effect.sync(() => pending.clear())),
+		);
 
 	const handleLine = (line: string) =>
 		Effect.try({
@@ -213,6 +221,13 @@ export const makePiRpcProcess = Effect.fn("makePiRpcProcess")(function* (options
 
 	const requestWithDeadline = (command: PiRpcMessage, bounded: boolean) =>
 		Effect.gen(function* () {
+			if (terminalDetail) {
+				return yield* new ProviderAdapterRequestError({
+					provider: "pi",
+					method: typeof command.type === "string" ? command.type : "rpc",
+					detail: terminalDetail,
+				});
+			}
 			const id = `t3-${++nextRequestId}`;
 			const deferred = yield* Deferred.make<PiRpcMessage, ProviderAdapterRequestError>();
 			pending.set(id, { deferred, interactive: !bounded });
