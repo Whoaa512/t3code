@@ -776,10 +776,12 @@ it.layer(testLayer)("PiAdapter fake RPC", (it) => {
 		Effect.gen(function* () {
 			const { seen } = yield* runTurn("tool-compose");
 			const bash = seen.filter((event) => event.itemId === "bash-1");
-			const types = bash.map((event) => event.type);
-			expect(types[0]).toBe("item.started");
-			expect(types.filter((type) => type === "item.started")).toHaveLength(1);
-			expect(types.at(-1)).toBe("item.completed");
+			expect(bash.map((event) => event.type)).toEqual([
+				"item.started",
+				"item.updated",
+				"item.updated",
+				"item.completed",
+			]);
 			expect(bash[0]).toMatchObject({
 				payload: {
 					itemType: "command_execution",
@@ -812,6 +814,7 @@ it.layer(testLayer)("PiAdapter fake RPC", (it) => {
 			expect(usage).toEqual([
 				{
 					usedTokens: 470,
+					totalProcessedTokens: 470,
 					maxTokens: 200000,
 					inputTokens: 450,
 					cachedInputTokens: 300,

@@ -18,6 +18,7 @@ import { getModelSelectionStringOptionValue } from "@t3tools/shared/model";
 import * as Crypto from "effect/Crypto";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Equal from "effect/Equal";
 import * as Exit from "effect/Exit";
 import * as PubSub from "effect/PubSub";
 import * as Scope from "effect/Scope";
@@ -69,7 +70,6 @@ interface ToolState {
 	readonly title: string;
 	readonly toolName: string;
 	args: Record<string, unknown>;
-	started: boolean;
 	lastOutput?: string | undefined;
 	tasks?: Map<number, SubagentTaskState> | undefined;
 }
@@ -373,20 +373,6 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (
 			});
 		});
 
-	const toolFor = (active: ActiveTurn, toolCallId: string, toolName: string) => {
-		const existing = active.tools.get(toolCallId);
-		if (existing) return existing;
-		const tool: ToolState = {
-			itemType: toolItemType(toolName),
-			title: titleForTool(toolName),
-			toolName,
-			args: {},
-			started: false,
-		};
-		active.tools.set(toolCallId, tool);
-		return tool;
-	};
-
 	const subagentTask = (
 		context: PiSessionContext,
 		active: ActiveTurn,
@@ -507,7 +493,6 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (
 		tool: ToolState,
 	) =>
 		Effect.gen(function* () {
-			tool.started = true;
 			const detail = toolInputSummary(tool.toolName, tool.args);
 			yield* emit({
 				type: "item.started",
@@ -548,6 +533,38 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (
 				},
 			});
 			yield* startSubagentTasks(context, active, toolCallId, tool);
+		});
+
+	const toolFor = (
+		context: PiSessionContext,
+		active: ActiveTurn,
+		toolCallId: string,
+		toolName: string,
+		args?: Record<string, unknown>,
+	) =>
+		Effect.gen(function* () {
+			const existing = active.tools.get(toolCallId);
+			if (!existing) {
+				const tool: ToolState = {
+					itemType: toolItemType(toolName),
+					title: titleForTool(toolName),
+					toolName,
+					args: args ?? {},
+				};
+				active.tools.set(toolCallId, tool);
+				yield* startTool(context, active, toolCallId, tool);
+				return tool;
+			}
+			if (!args || Equal.equals(args, existing.args)) return existing;
+			existing.args = args;
+			yield* updateTool(
+				context,
+				active,
+				toolCallId,
+				existing,
+				toolInputSummary(existing.toolName, existing.args),
+			);
+			return existing;
 		});
 
 	const completeTool = (
@@ -603,26 +620,19 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (
 			if (type === "toolcall_start") {
 				const toolCallId = nonEmptyString(update.id);
 				if (!toolCallId) return;
-				const tool = toolFor(active, toolCallId, nonEmptyString(update.toolName) ?? "tool");
-				if (!tool.started) yield* startTool(context, active, toolCallId, tool);
+				yield* toolFor(context, active, toolCallId, nonEmptyString(update.toolName) ?? "tool");
 				return;
 			}
 			if (type === "toolcall_end") {
 				const call = isRecord(update.toolCall) ? update.toolCall : {};
 				const toolCallId = nonEmptyString(call.id);
 				if (!toolCallId) return;
-				const tool = toolFor(active, toolCallId, nonEmptyString(call.name) ?? "tool");
-				if (isRecord(call.arguments)) tool.args = call.arguments;
-				if (!tool.started) {
-					yield* startTool(context, active, toolCallId, tool);
-					return;
-				}
-				yield* updateTool(
+				yield* toolFor(
 					context,
 					active,
 					toolCallId,
-					tool,
-					toolInputSummary(tool.toolName, tool.args),
+					nonEmptyString(call.name) ?? "tool",
+					isRecord(call.arguments) ? call.arguments : undefined,
 				);
 				return;
 			}
@@ -654,9 +664,7 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (
 			context.lifetimeTokens += usedTokens;
 			const snapshot: ThreadTokenUsageSnapshot = {
 				usedTokens,
-				...(context.lifetimeTokens > usedTokens
-					? { totalProcessedTokens: context.lifetimeTokens }
-					: {}),
+				totalProcessedTokens: context.lifetimeTokens,
 				...(context.contextWindow ? { maxTokens: context.contextWindow } : {}),
 				inputTokens: last.input,
 				cachedInputTokens: last.cachedInput,
@@ -837,19 +845,13 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (
 			if (message.type === "tool_execution_start") {
 				const toolCallId = nonEmptyString(message.toolCallId);
 				if (!toolCallId) return;
-				const tool = toolFor(active, toolCallId, nonEmptyString(message.toolName) ?? "tool");
-				if (isRecord(message.args)) tool.args = message.args;
-				if (tool.started) {
-					yield* updateTool(
-						context,
-						active,
-						toolCallId,
-						tool,
-						toolInputSummary(tool.toolName, tool.args),
-					);
-					return;
-				}
-				yield* startTool(context, active, toolCallId, tool);
+				yield* toolFor(
+					context,
+					active,
+					toolCallId,
+					nonEmptyString(message.toolName) ?? "tool",
+					isRecord(message.args) ? message.args : undefined,
+				);
 				return;
 			}
 
@@ -857,7 +859,7 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (
 				const toolCallId = nonEmptyString(message.toolCallId);
 				if (!toolCallId) return;
 				const tool = active.tools.get(toolCallId);
-				if (!tool?.started) return;
+				if (!tool) return;
 				yield* progressSubagentTasks(context, active, toolCallId, tool, message.partialResult);
 				const text = truncate(textFromToolResult(message.partialResult), MAX_TOOL_OUTPUT_CHARS);
 				if (!text || text === tool.lastOutput) return;
@@ -869,8 +871,12 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (
 			if (message.type === "tool_execution_end") {
 				const toolCallId = nonEmptyString(message.toolCallId);
 				if (!toolCallId) return;
-				const tool = toolFor(active, toolCallId, nonEmptyString(message.toolName) ?? "tool");
-				if (!tool.started) yield* startTool(context, active, toolCallId, tool);
+				const tool = yield* toolFor(
+					context,
+					active,
+					toolCallId,
+					nonEmptyString(message.toolName) ?? "tool",
+				);
 				yield* completeTool(
 					context,
 					active,
