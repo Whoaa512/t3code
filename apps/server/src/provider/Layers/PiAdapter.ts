@@ -577,6 +577,14 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (
 			});
 		});
 
+	const closeOpenBlocks = (context: PiSessionContext, active: ActiveTurn) =>
+		Effect.gen(function* () {
+			for (const block of active.blocks.values()) {
+				if (block.started) yield* completeBlock(context, active, block);
+			}
+			active.blocks.clear();
+		});
+
 	const failOpenTools = (context: PiSessionContext, active: ActiveTurn) =>
 		Effect.forEach(
 			[...active.tools.entries()],
@@ -675,10 +683,7 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (
 		Effect.gen(function* () {
 			const active = context.activeTurn;
 			if (!active) return;
-			for (const block of active.blocks.values()) {
-				if (block.started) yield* completeBlock(context, active, block);
-			}
-			active.blocks.clear();
+			yield* closeOpenBlocks(context, active);
 			yield* failOpenTools(context, active);
 			context.turns.push({ id: active.turnId, items: [] });
 			context.activeTurn = undefined;
@@ -890,6 +895,7 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (
 			}
 
 			if (message.type === "agent_settled") {
+				if (!active.agentStarted) return;
 				const failed = active.stopReason === "error";
 				const cancelled = active.stopReason === "aborted";
 				yield* refreshNativeIdentity(context);
@@ -1144,6 +1150,8 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (
 			yield* context.rpc.request({ type: "clear_queue" }).pipe(Effect.ignore);
 			yield* cancelPendingUi(context);
 			yield* context.rpc.request({ type: "abort" }).pipe(Effect.ignore);
+			yield* refreshNativeIdentity(context).pipe(Effect.ignore);
+			yield* closeOpenBlocks(context, active);
 			yield* failOpenTools(context, active);
 			yield* emit({
 				type: "turn.aborted",
@@ -1212,6 +1220,7 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (
 				yield* context.rpc.request({ type: "abort" }).pipe(Effect.ignore);
 			}
 			yield* cancelPendingUi(context);
+			yield* settleTurn(context, "cancelled");
 			yield* context.rpc.close;
 			yield* Scope.close(context.scope, Exit.void);
 			sessions.delete(threadId);

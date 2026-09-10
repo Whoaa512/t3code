@@ -160,6 +160,23 @@ const handle = (command) => {
       emit({ type: "tool_execution_start", toolCallId: "bash-1", toolName: "bash", args: { command: "sleep 99" } });
       return finish("aborted");
     }
+    if (command.message === "hang") {
+      emit({ type: "agent_start" });
+      respond(command);
+      emit({ type: "message_start", message: { role: "assistant" } });
+      emit({ type: "message_update", assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "working" } });
+      emit({ type: "tool_execution_start", toolCallId: "hang-1", toolName: "bash", args: { command: "sleep 99" } });
+      return;
+    }
+    if (command.message === "after-stale") {
+      isStreaming = true;
+      respond(command);
+      emit({ type: "agent_settled" });
+      emit({ type: "agent_start" });
+      emit({ type: "message_end", message: { role: "assistant", stopReason: "stop" } });
+      emit({ type: "agent_end", messages: [] });
+      return emit({ type: "agent_settled" });
+    }
     if (command.message === "tool-result-after-error") {
       emit({ type: "agent_start" });
       respond(command);
@@ -180,6 +197,7 @@ const handle = (command) => {
     emit({ type: "tool_execution_update", toolCallId: "tool-1", toolName: "bash", partialResult: { content: [{ type: "text", text: "partial" }] } });
     emit({ type: "tool_execution_end", toolCallId: "tool-1", toolName: "bash", result: { content: [{ type: "text", text: "done" }] }, isError: false });
     if (command.message === "cancel") {
+      emit({ type: "tool_execution_start", toolCallId: "tool-2", toolName: "bash", args: { command: "sleep 99" } });
       emit({ type: "agent_end", messages: [], willRetry: false });
       return emit({ type: "extension_ui_request", id: "cancel-1", method: "input", title: "Waiting" });
     }
@@ -391,12 +409,14 @@ it.layer(testLayer)("PiAdapter fake RPC", (it) => {
 				},
 			});
 			const requested = yield* Deferred.make<void>();
+			const seen: ProviderRuntimeEvent[] = [];
 			const fiber = yield* Effect.forkChild(
-				Stream.runForEach(adapter.streamEvents, (event) =>
-					event.type === "user-input.requested"
+				Stream.runForEach(adapter.streamEvents, (event) => {
+					seen.push(event);
+					return event.type === "user-input.requested"
 						? Deferred.succeed(requested, undefined).pipe(Effect.asVoid)
-						: Effect.void,
-				),
+						: Effect.void;
+				}),
 			);
 			const turn = yield* adapter.sendTurn({ threadId, input: "cancel" });
 			yield* Deferred.await(requested);
@@ -404,6 +424,20 @@ it.layer(testLayer)("PiAdapter fake RPC", (it) => {
 			yield* adapter.interruptTurn(threadId, turn.turnId);
 			yield* adapter.stopSession(threadId);
 			yield* Fiber.interrupt(fiber);
+
+			const textItem = seen.find((event) => event.type === "content.delta")?.itemId;
+			expect(textItem).toBeDefined();
+			expect(
+				seen.filter((event) => event.type === "item.completed").map((event) => event.itemId),
+			).toEqual(["tool-1", textItem, "tool-2"]);
+			expect(
+				seen.find((event) => event.itemId === "tool-2" && event.type === "item.completed"),
+			).toMatchObject({
+				payload: { status: "failed" },
+			});
+			expect(seen.filter((event) => event.type === "turn.aborted")).toHaveLength(1);
+			expect(seen.filter((event) => event.type === "turn.completed")).toHaveLength(0);
+			expect(seen.at(-1)).toMatchObject({ type: "session.exited" });
 
 			const lines = (yield* Effect.promise(() => NodeFSP.readFile(log, "utf8")))
 				.trim()
@@ -895,6 +929,115 @@ it.layer(testLayer)("PiAdapter fake RPC", (it) => {
 				type: "turn.completed",
 				payload: { state: "cancelled" },
 			});
+		}).pipe(Effect.scoped),
+	);
+
+	it.effect("ignores a stale agent_settled from an interrupted turn", () =>
+		Effect.gen(function* () {
+			const root = yield* Effect.promise(() =>
+				NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-pi-stale-")),
+			);
+			const binaryPath = writeFakeCli({
+				directory: root,
+				name: "pi",
+				source: fakePiSource,
+				env: { PI_TEST_LOG: NodePath.join(root, "rpc.jsonl") },
+			});
+			const adapter = yield* makePiAdapter(decodePiSettings({ binaryPath }), {
+				instanceId,
+				environment: { ...process.env },
+				defaultCwd: root,
+				compatibilityExtensionPath: "/tmp/compat.mjs",
+			});
+			const threadId = ThreadId.make("pi-stale-thread");
+			yield* adapter.startSession({
+				threadId,
+				providerInstanceId: instanceId,
+				runtimeMode: "full-access",
+			});
+			const seen: ProviderRuntimeEvent[] = [];
+			const toolStarted = yield* Deferred.make<void>();
+			const completed = yield* Deferred.make<void>();
+			const fiber = yield* Effect.forkChild(
+				Stream.runForEach(adapter.streamEvents, (event) => {
+					seen.push(event);
+					if (event.type === "item.started" && event.itemId === "hang-1") {
+						return Deferred.succeed(toolStarted, undefined).pipe(Effect.asVoid);
+					}
+					return event.type === "turn.completed"
+						? Deferred.succeed(completed, undefined).pipe(Effect.asVoid)
+						: Effect.void;
+				}),
+			);
+			const first = yield* adapter.sendTurn({ threadId, input: "hang" });
+			yield* Deferred.await(toolStarted);
+			yield* adapter.interruptTurn(threadId, first.turnId);
+			const second = yield* adapter.sendTurn({ threadId, input: "after-stale" });
+			yield* Deferred.await(completed);
+			yield* Fiber.interrupt(fiber);
+
+			const completions = seen.filter((event) => event.type === "turn.completed");
+			expect(completions).toHaveLength(1);
+			expect(completions[0]).toMatchObject({
+				turnId: second.turnId,
+				payload: { state: "completed", stopReason: "stop" },
+			});
+			expect((yield* adapter.listSessions())[0]?.status).toBe("ready");
+		}).pipe(Effect.scoped),
+	);
+
+	it.effect("settles the active turn and fails open work when the session stops", () =>
+		Effect.gen(function* () {
+			const root = yield* Effect.promise(() =>
+				NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-pi-stop-")),
+			);
+			const binaryPath = writeFakeCli({
+				directory: root,
+				name: "pi",
+				source: fakePiSource,
+				env: { PI_TEST_LOG: NodePath.join(root, "rpc.jsonl") },
+			});
+			const adapter = yield* makePiAdapter(decodePiSettings({ binaryPath }), {
+				instanceId,
+				environment: { ...process.env },
+				defaultCwd: root,
+				compatibilityExtensionPath: "/tmp/compat.mjs",
+			});
+			const threadId = ThreadId.make("pi-stop-thread");
+			yield* adapter.startSession({
+				threadId,
+				providerInstanceId: instanceId,
+				runtimeMode: "full-access",
+			});
+			const seen: ProviderRuntimeEvent[] = [];
+			const toolStarted = yield* Deferred.make<void>();
+			const fiber = yield* Effect.forkChild(
+				Stream.runForEach(adapter.streamEvents, (event) => {
+					seen.push(event);
+					return event.type === "item.started" && event.itemId === "hang-1"
+						? Deferred.succeed(toolStarted, undefined).pipe(Effect.asVoid)
+						: Effect.void;
+				}),
+			);
+			const turn = yield* adapter.sendTurn({ threadId, input: "hang" });
+			yield* Deferred.await(toolStarted);
+			yield* adapter.stopSession(threadId);
+			yield* Fiber.interrupt(fiber);
+
+			const textItem = seen.find((event) => event.type === "content.delta")?.itemId;
+			expect(
+				seen.filter((event) => event.type === "item.completed").map((event) => event.itemId),
+			).toEqual([textItem, "hang-1"]);
+			expect(
+				seen.find((event) => event.itemId === "hang-1" && event.type === "item.completed"),
+			).toMatchObject({
+				payload: { status: "failed" },
+			});
+			expect(seen.slice(-2)).toMatchObject([
+				{ type: "turn.completed", turnId: turn.turnId, payload: { state: "cancelled" } },
+				{ type: "session.exited" },
+			]);
+			expect(yield* adapter.hasSession(threadId)).toBe(false);
 		}).pipe(Effect.scoped),
 	);
 
