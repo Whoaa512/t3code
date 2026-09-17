@@ -1289,6 +1289,18 @@ const ThreadHistoryImportCommand = Schema.Struct({
       createdAt: IsoDateTime,
     }),
   ).check(Schema.isNonEmpty()),
+  activities: Schema.optional(
+    Schema.Array(
+      Schema.Struct({
+        activityId: EventId,
+        tone: OrchestrationThreadActivityTone,
+        kind: TrimmedNonEmptyString,
+        summary: TrimmedNonEmptyString,
+        payload: Schema.Unknown,
+        createdAt: IsoDateTime,
+      }),
+    ),
+  ),
 });
 
 const ThreadProposedPlanUpsertCommand = Schema.Struct({

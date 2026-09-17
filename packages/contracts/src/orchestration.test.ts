@@ -1364,3 +1364,37 @@ it("isProviderSendTurnSupportedImageMimeType accepts raster formats and rejects 
   assert.strictEqual(isProviderSendTurnSupportedImageMimeType("IMAGE/JPEG"), true);
   assert.strictEqual(isProviderSendTurnSupportedImageMimeType("image/svg+xml"), false);
 });
+
+it.effect("decodes thread history imports with tool activities", () =>
+  Effect.gen(function* () {
+    const command = yield* decodeOrchestrationCommand({
+      type: "thread.history.import",
+      commandId: "command-history-activities",
+      threadId: "import:pi:session-1",
+      messages: [
+        {
+          messageId: "import:pi:session-1:000000",
+          role: "user",
+          text: "Hello",
+          createdAt: "2026-01-01T00:00:00.000Z",
+        },
+      ],
+      activities: [
+        {
+          activityId: "import:pi:session-1:activity:000000",
+          tone: "tool",
+          kind: "tool.completed",
+          summary: "Command run",
+          payload: { itemType: "command_execution" },
+          createdAt: "2026-01-01T00:00:01.000Z",
+        },
+      ],
+    });
+
+    assert.strictEqual(command.type, "thread.history.import");
+    assert.strictEqual(
+      command.type === "thread.history.import" ? command.activities?.length : undefined,
+      1,
+    );
+  }),
+);
