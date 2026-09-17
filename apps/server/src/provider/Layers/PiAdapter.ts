@@ -36,6 +36,16 @@ import type {
 	ProviderThreadTurnSnapshot,
 } from "../Services/ProviderAdapter.ts";
 import { makePiRpcProcess, type PiRpcMessage, type PiRpcProcess } from "../pi/PiRpc.ts";
+import {
+	PI_MAX_TOOL_OUTPUT_CHARS,
+	PI_SUBAGENT_TOOL,
+	piTitleForTool,
+	piToolData,
+	piToolInputSummary,
+	piToolItemType,
+	piTruncate,
+	type PiToolItemType,
+} from "../pi/piToolPresentation.ts";
 
 const PROVIDER = ProviderDriverKind.make("pi");
 
@@ -53,12 +63,6 @@ interface ContentBlock {
 	started: boolean;
 }
 
-type ToolItemType =
-	| "command_execution"
-	| "file_change"
-	| "dynamic_tool_call"
-	| "collab_agent_tool_call";
-
 interface SubagentTaskState {
 	readonly taskId: RuntimeTaskId;
 	lastDescription?: string | undefined;
@@ -66,7 +70,7 @@ interface SubagentTaskState {
 }
 
 interface ToolState {
-	readonly itemType: ToolItemType;
+	readonly itemType: PiToolItemType;
 	readonly title: string;
 	readonly toolName: string;
 	args: Record<string, unknown>;
@@ -171,29 +175,7 @@ function textFromToolResult(value: unknown): string {
 		.join("\n");
 }
 
-const MAX_TOOL_OUTPUT_CHARS = 4000;
-const MAX_TOOL_INPUT_SUMMARY_CHARS = 200;
 const MAX_SUBAGENT_SUMMARY_CHARS = 300;
-const SUBAGENT_TOOL = "subagent";
-
-function toolItemType(name: string): ToolItemType {
-	if (name === "bash") return "command_execution";
-	if (name === "write" || name === "edit") return "file_change";
-	if (name === SUBAGENT_TOOL) return "collab_agent_tool_call";
-	return "dynamic_tool_call";
-}
-
-function titleForTool(name: string): string {
-	if (name === "bash") return "Command run";
-	if (name === "write" || name === "edit") return "File change";
-	if (name === "read") return "Read file";
-	if (name === SUBAGENT_TOOL) return "Subagent task";
-	return name;
-}
-
-function truncate(text: string, max: number): string {
-	return text.length > max ? `${text.slice(0, max)}…` : text;
-}
 
 interface SubagentMember {
 	readonly agent: string;
@@ -233,7 +215,7 @@ function subagentProgress(result: Record<string, unknown>): string | undefined {
 			const block = message.content[j];
 			if (!isRecord(block) || block.type !== "text") continue;
 			const text = nonEmptyString(block.text);
-			if (text) return truncate(text, MAX_SUBAGENT_SUMMARY_CHARS);
+			if (text) return piTruncate(text, MAX_SUBAGENT_SUMMARY_CHARS);
 		}
 	}
 	const turns = isRecord(result.usage) ? result.usage.turns : undefined;
@@ -245,15 +227,8 @@ function subagentFailed(result: Record<string, unknown> | undefined): boolean {
 	return result.exitCode !== 0 || result.stopReason === "error" || result.stopReason === "aborted";
 }
 
-function toolInputSummary(name: string, args: Record<string, unknown>): string | undefined {
-	if (name === "bash") return nonEmptyString(args.command);
-	if (name === "read" || name === "write" || name === "edit") return nonEmptyString(args.path);
-	if (Object.keys(args).length === 0) return undefined;
-	return truncate(JSON.stringify(args), MAX_TOOL_INPUT_SUMMARY_CHARS);
-}
-
 function toolData(tool: ToolState) {
-	return { toolName: tool.toolName, item: { input: tool.args } };
+	return piToolData(tool.toolName, tool.args);
 }
 
 export function piProcessEnvironment(environment: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
@@ -396,12 +371,12 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (
 				turnId: active.turnId,
 				payload: {
 					taskId: task.taskId,
-					taskType: SUBAGENT_TOOL,
+					taskType: PI_SUBAGENT_TOOL,
 					toolUseId: toolCallId,
 					title: member.agent,
 					agentIndex: index,
 					...(member.task
-						? { description: truncate(member.task, MAX_SUBAGENT_SUMMARY_CHARS) }
+						? { description: piTruncate(member.task, MAX_SUBAGENT_SUMMARY_CHARS) }
 						: {}),
 				},
 			});
@@ -415,7 +390,7 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (
 		tool: ToolState,
 	) =>
 		Effect.forEach(
-			tool.toolName === SUBAGENT_TOOL ? subagentMembers(tool.args) : [],
+			tool.toolName === PI_SUBAGENT_TOOL ? subagentMembers(tool.args) : [],
 			(member, index) => subagentTask(context, active, toolCallId, tool, index, member),
 			{ discard: true },
 		);
@@ -445,7 +420,7 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (
 						payload: {
 							taskId: task.taskId,
 							description,
-							taskType: SUBAGENT_TOOL,
+							taskType: PI_SUBAGENT_TOOL,
 							toolUseId: toolCallId,
 							agentIndex: index,
 						},
@@ -477,7 +452,7 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (
 						taskId: task.taskId,
 						status:
 							result === undefined ? "stopped" : subagentFailed(member) ? "failed" : "completed",
-						taskType: SUBAGENT_TOOL,
+						taskType: PI_SUBAGENT_TOOL,
 						toolUseId: toolCallId,
 						agentIndex: index,
 						...(summary ? { summary } : {}),
@@ -493,7 +468,7 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (
 		tool: ToolState,
 	) =>
 		Effect.gen(function* () {
-			const detail = toolInputSummary(tool.toolName, tool.args);
+			const detail = piToolInputSummary(tool.toolName, tool.args);
 			yield* emit({
 				type: "item.started",
 				threadId: context.threadId,
@@ -546,8 +521,8 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (
 			const existing = active.tools.get(toolCallId);
 			if (!existing) {
 				const tool: ToolState = {
-					itemType: toolItemType(toolName),
-					title: titleForTool(toolName),
+					itemType: piToolItemType(toolName),
+					title: piTitleForTool(toolName),
 					toolName,
 					args: args ?? {},
 				};
@@ -562,7 +537,7 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (
 				active,
 				toolCallId,
 				existing,
-				toolInputSummary(existing.toolName, existing.args),
+				piToolInputSummary(existing.toolName, existing.args),
 			);
 			return existing;
 		});
@@ -861,7 +836,10 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (
 				const tool = active.tools.get(toolCallId);
 				if (!tool) return;
 				yield* progressSubagentTasks(context, active, toolCallId, tool, message.partialResult);
-				const text = truncate(textFromToolResult(message.partialResult), MAX_TOOL_OUTPUT_CHARS);
+				const text = piTruncate(
+					textFromToolResult(message.partialResult),
+					PI_MAX_TOOL_OUTPUT_CHARS,
+				);
 				if (!text || text === tool.lastOutput) return;
 				tool.lastOutput = text;
 				yield* updateTool(context, active, toolCallId, tool, text);
@@ -883,7 +861,7 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (
 					toolCallId,
 					tool,
 					message.isError === true ? "failed" : "completed",
-					truncate(textFromToolResult(message.result), MAX_TOOL_OUTPUT_CHARS),
+					piTruncate(textFromToolResult(message.result), PI_MAX_TOOL_OUTPUT_CHARS),
 					message.result ?? {},
 				);
 				return;
