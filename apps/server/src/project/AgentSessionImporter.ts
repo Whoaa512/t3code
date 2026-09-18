@@ -4,6 +4,7 @@ import {
   DEFAULT_MODEL_BY_PROVIDER,
   DEFAULT_PROVIDER_INTERACTION_MODE,
   DEFAULT_RUNTIME_MODE,
+  EventId,
   AgentSessionImportProjectChangedError,
   AgentSessionImportProjectNotFoundError,
   AgentSessionSource,
@@ -70,6 +71,17 @@ function hasImportedHistory(thread: OrchestrationThread): boolean {
   return thread.messages.some((message) => isImportedAgentSessionMessageId(message.id));
 }
 
+function importedThreadId(providerInstanceId: string, providerSessionId: string): ThreadId {
+  return ThreadId.make(`import:${providerInstanceId}:${providerSessionId}`);
+}
+
+function resumeCursorSessionId(cursor: unknown): string | null {
+  if (typeof cursor !== "object" || cursor === null || !("sessionId" in cursor)) return null;
+  return typeof cursor.sessionId === "string" && cursor.sessionId.length > 0
+    ? cursor.sessionId
+    : null;
+}
+
 function hasImportBlockingActivity(
   thread: OrchestrationThread,
   importedHistoryPresent: boolean,
@@ -81,7 +93,7 @@ function hasImportBlockingActivity(
     thread.session !== null ||
     thread.messages.some((message) => !isImportedAgentSessionMessageId(message.id)) ||
     thread.proposedPlans.length > 0 ||
-    thread.activities.length > 0 ||
+    thread.activities.some((activity) => !isImportedAgentSessionMessageId(activity.id)) ||
     thread.checkpoints.length > 0 ||
     thread.snoozedUntil != null ||
     thread.snoozedAt != null ||
@@ -94,6 +106,21 @@ function hasImportBlockingActivity(
       ? thread.settledOverride !== "settled"
       : thread.settledOverride !== null || thread.settledAt !== null)
   );
+}
+
+function importResumeCursor(
+  thread: AgentSessionScanner.AgentSessionThread,
+  threadId: ThreadId,
+  filePath: string,
+): unknown {
+  switch (thread.source) {
+    case "codex":
+      return { threadId: thread.providerSessionId };
+    case "claudeAgent":
+      return { threadId, resume: thread.providerSessionId };
+    case "pi":
+      return { schemaVersion: 1, sessionId: thread.providerSessionId, sessionFile: filePath };
+  }
 }
 
 /** Import recent transcript text and persist the cursor needed to resume its provider session. */
@@ -132,6 +159,25 @@ export const importRecentAgentThreads = Effect.fn("importRecentAgentThreads")(fu
     workspaceRoot,
     completedSources.map((entry) => entry.source),
   );
+  // T3's own pi threads write transcripts into the same pi sessions directory.
+  // A session already bound to a live (non-import) thread is not history to
+  // import; it is that thread.
+  const ownedPiSessionIds = yield* Effect.cached(
+    directory.listBindings().pipe(
+      Effect.map((bindings) => {
+        const owned = new Set<string>();
+        for (const binding of bindings) {
+          if (binding.provider !== "pi" || isImportedAgentSessionMessageId(binding.threadId)) {
+            continue;
+          }
+          const sessionId = resumeCursorSessionId(binding.resumeCursor);
+          if (sessionId !== null) owned.add(`${binding.providerInstanceId}\0${sessionId}`);
+        }
+        return owned;
+      }),
+      Effect.mapError((cause) => new AgentSessionScanError({ operation: "read-projects", cause })),
+    ),
+  );
   const importedThreadIds = new Set<ThreadId>();
   let importedCount = 0;
   let skippedCount = 0;
@@ -143,8 +189,9 @@ export const importRecentAgentThreads = Effect.fn("importRecentAgentThreads")(fu
         return;
       }
       if (outcome._tag === "AlreadyImported" || outcome._tag === "Duplicate") {
-        const threadId = ThreadId.make(
-          `import:${outcome.source.providerInstanceId}:${outcome.source.providerSessionId}`,
+        const threadId = importedThreadId(
+          outcome.source.providerInstanceId,
+          outcome.source.providerSessionId,
         );
         if (outcome._tag === "AlreadyImported") {
           importedThreadIds.add(threadId);
@@ -164,9 +211,14 @@ export const importRecentAgentThreads = Effect.fn("importRecentAgentThreads")(fu
         return;
       }
       const thread = outcome.thread;
-      const threadId = ThreadId.make(
-        `import:${thread.providerInstanceId}:${thread.providerSessionId}`,
-      );
+      if (
+        thread.source === "pi" &&
+        (yield* ownedPiSessionIds).has(`${thread.providerInstanceId}\0${thread.providerSessionId}`)
+      ) {
+        skippedCount += 1;
+        return;
+      }
+      const threadId = importedThreadId(thread.providerInstanceId, thread.providerSessionId);
       const imported = yield* Effect.gen(function* () {
         const provider = ProviderDriverKind.make(thread.source);
         const model = thread.model ?? DEFAULT_MODEL_BY_PROVIDER[provider] ?? DEFAULT_MODEL;
@@ -230,10 +282,7 @@ export const importRecentAgentThreads = Effect.fn("importRecentAgentThreads")(fu
               providerInstanceId: thread.providerInstanceId,
               status: "stopped",
               runtimeMode: DEFAULT_RUNTIME_MODE,
-              resumeCursor:
-                thread.source === "codex"
-                  ? { threadId: thread.providerSessionId }
-                  : { threadId, resume: thread.providerSessionId },
+              resumeCursor: importResumeCursor(thread, threadId, outcome.source.filePath),
               runtimePayload: { cwd: workspaceRoot },
             },
             { onConflict: "ignore" },
@@ -268,6 +317,20 @@ export const importRecentAgentThreads = Effect.fn("importRecentAgentThreads")(fu
               text: message.text,
               createdAt: message.createdAt,
             })),
+            ...(thread.activities.length > 0
+              ? {
+                  activities: thread.activities.map((activity, index) => ({
+                    activityId: EventId.make(
+                      `${threadId}:activity:${String(index).padStart(6, "0")}`,
+                    ),
+                    tone: activity.tone,
+                    kind: activity.kind,
+                    summary: activity.summary,
+                    payload: activity.payload,
+                    createdAt: activity.createdAt,
+                  })),
+                }
+              : {}),
           });
         }
 

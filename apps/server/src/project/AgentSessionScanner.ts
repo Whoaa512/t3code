@@ -350,7 +350,7 @@ function piActivePath(
     path.push(current);
     current = current.parentId ? byId.get(current.parentId) : undefined;
   }
-  return path.reverse();
+  return path.toReversed();
 }
 
 function piToolArguments(value: unknown): Record<string, unknown> {

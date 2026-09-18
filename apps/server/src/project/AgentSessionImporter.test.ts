@@ -78,6 +78,7 @@ const makeThread = (source: "codex" | "claudeAgent"): AgentSessionScanner.AgentS
     { role: "user", text: "Fix the bug", createdAt: "2026-08-24T10:00:00.000Z" },
     { role: "assistant", text: "Fixed", createdAt: "2026-08-24T10:01:00.000Z" },
   ],
+  activities: [],
 });
 
 const makeThreadOutcome = (thread: AgentSessionScanner.AgentSessionThread) =>
