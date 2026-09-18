@@ -174,6 +174,169 @@ it.layer(NodeServices.layer)("thread history import", (it) => {
     }),
   );
 
+  it.effect("interleaves imported activities with messages by createdAt", () =>
+    Effect.gen(function* () {
+      const createdAt = "2026-08-24T10:00:00.000Z";
+      const threadId = ThreadId.make("import:pi:session-1");
+      const readModel = yield* projectEvent(createEmptyReadModel(createdAt), {
+        sequence: 1,
+        eventId: EventId.make("event-pi-thread-created"),
+        aggregateKind: "thread",
+        aggregateId: threadId,
+        type: "thread.created",
+        occurredAt: createdAt,
+        commandId: CommandId.make("command-pi-thread-created"),
+        causationEventId: null,
+        correlationId: CommandId.make("command-pi-thread-created"),
+        metadata: {},
+        payload: {
+          threadId,
+          projectId: ProjectId.make("project-1"),
+          title: "Imported thread",
+          modelSelection: { instanceId: ProviderInstanceId.make("pi"), model: "claude-opus-4-1" },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          createdAt,
+          updatedAt: createdAt,
+        },
+      });
+
+      const events = yield* decideOrchestrationCommand({
+        command: {
+          type: "thread.history.import",
+          commandId: CommandId.make("command-import-pi-history"),
+          threadId,
+          messages: [
+            {
+              messageId: MessageId.make(`${threadId}:000000`),
+              role: "user",
+              text: "List files",
+              createdAt,
+            },
+            {
+              messageId: MessageId.make(`${threadId}:000001`),
+              role: "assistant",
+              text: "Done",
+              createdAt: "2026-08-24T10:00:20.000Z",
+            },
+          ],
+          activities: [
+            {
+              activityId: EventId.make(`${threadId}:activity:000000`),
+              tone: "tool",
+              kind: "tool.completed",
+              summary: "Command run",
+              payload: { toolCallId: "call-1", status: "completed" },
+              createdAt: "2026-08-24T10:00:10.000Z",
+            },
+          ],
+        },
+        readModel,
+      });
+
+      expect(events).toMatchObject([
+        { type: "thread.message-sent", payload: { role: "user" } },
+        {
+          type: "thread.activity-appended",
+          metadata: { historyImport: true },
+          occurredAt: "2026-08-24T10:00:10.000Z",
+          payload: {
+            threadId,
+            activity: {
+              id: `${threadId}:activity:000000`,
+              tone: "tool",
+              kind: "tool.completed",
+              summary: "Command run",
+              turnId: null,
+              createdAt: "2026-08-24T10:00:10.000Z",
+            },
+          },
+        },
+        { type: "thread.message-sent", payload: { role: "assistant" } },
+        { type: "thread.settled", payload: { settledAt: "2026-08-24T10:00:20.000Z" } },
+      ]);
+    }),
+  );
+
+  it.effect("rejects history import when the thread has live activities", () =>
+    Effect.gen(function* () {
+      const createdAt = "2026-08-24T10:00:00.000Z";
+      const threadId = ThreadId.make("import:pi:live-activity");
+      const withThread = yield* projectEvent(createEmptyReadModel(createdAt), {
+        sequence: 1,
+        eventId: EventId.make("event-live-activity-thread-created"),
+        aggregateKind: "thread",
+        aggregateId: threadId,
+        type: "thread.created",
+        occurredAt: createdAt,
+        commandId: CommandId.make("command-live-activity-thread-created"),
+        causationEventId: null,
+        correlationId: CommandId.make("command-live-activity-thread-created"),
+        metadata: {},
+        payload: {
+          threadId,
+          projectId: ProjectId.make("project-1"),
+          title: "Imported thread",
+          modelSelection: { instanceId: ProviderInstanceId.make("pi"), model: "claude-opus-4-1" },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          createdAt,
+          updatedAt: createdAt,
+        },
+      });
+      const readModel = yield* projectEvent(withThread, {
+        sequence: 2,
+        eventId: EventId.make("event-live-activity"),
+        aggregateKind: "thread",
+        aggregateId: threadId,
+        type: "thread.activity-appended",
+        occurredAt: createdAt,
+        commandId: CommandId.make("command-live-activity"),
+        causationEventId: null,
+        correlationId: CommandId.make("command-live-activity"),
+        metadata: {},
+        payload: {
+          threadId,
+          activity: {
+            id: EventId.make("live-activity-1"),
+            tone: "tool",
+            kind: "tool.completed",
+            summary: "Command run",
+            payload: {},
+            turnId: null,
+            createdAt,
+          },
+        },
+      });
+
+      const error = yield* Effect.flip(
+        decideOrchestrationCommand({
+          command: {
+            type: "thread.history.import",
+            commandId: CommandId.make("command-import-live-activity"),
+            threadId,
+            messages: [
+              {
+                messageId: MessageId.make(`${threadId}:000000`),
+                role: "user",
+                text: "Old work",
+                createdAt,
+              },
+            ],
+          },
+          readModel,
+        }),
+      );
+
+      expect(error._tag).toBe("OrchestrationCommandInvariantError");
+      expect(error.message).toContain("must be active and empty");
+    }),
+  );
+
   it.effect("allows a thread with a newly imported user message to be settled", () =>
     Effect.gen(function* () {
       const createdAt = "2026-08-24T10:00:00.000Z";

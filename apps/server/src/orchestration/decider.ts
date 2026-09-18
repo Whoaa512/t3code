@@ -6,6 +6,7 @@ import {
   ThreadLinkedPullRequest,
   UserInputRequestedPayload,
   isImportedAgentSessionMessageId,
+  type IsoDateTime,
   type OrchestrationCommand,
   type OrchestrationEvent,
   type OrchestrationReadModel,
@@ -1612,7 +1613,8 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         thread.messages.length > 0 ||
         thread.latestTurn !== null ||
         thread.session !== null ||
-        openRequests(thread).size > 0
+        openRequests(thread).size > 0 ||
+        thread.activities.some((activity) => !isImportedAgentSessionMessageId(activity.id))
       ) {
         return yield* new OrchestrationCommandInvariantError({
           commandType: command.type,
@@ -1627,16 +1629,57 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         });
       }
 
+      const entries: Array<
+        | { kind: "message"; createdAt: IsoDateTime; message: (typeof command.messages)[number] }
+        | {
+            kind: "activity";
+            createdAt: IsoDateTime;
+            activity: NonNullable<typeof command.activities>[number];
+          }
+      > = [
+        ...command.messages.map((message) => ({
+          kind: "message" as const,
+          createdAt: message.createdAt,
+          message,
+        })),
+        ...(command.activities ?? []).map((activity) => ({
+          kind: "activity" as const,
+          createdAt: activity.createdAt,
+          activity,
+        })),
+      ].sort((left, right) => compareDateTimeStrings(left.createdAt, right.createdAt));
+
       const events: Array<PlannedOrchestrationEvent> = [];
-      for (const message of command.messages) {
+      for (const entry of entries) {
+        const base = yield* withEventBase({
+          aggregateKind: "thread",
+          aggregateId: command.threadId,
+          occurredAt: entry.createdAt,
+          commandId: command.commandId,
+          metadata: { historyImport: true },
+        });
+        if (entry.kind === "activity") {
+          events.push({
+            ...base,
+            type: "thread.activity-appended",
+            payload: {
+              threadId: command.threadId,
+              activity: {
+                id: entry.activity.activityId,
+                tone: entry.activity.tone,
+                kind: entry.activity.kind,
+                summary: entry.activity.summary,
+                payload: entry.activity.payload,
+                turnId: null,
+                createdAt: entry.activity.createdAt,
+              },
+            },
+          });
+          continue;
+        }
+        const message = entry.message;
         events.push({
-          ...(yield* withEventBase({
-            aggregateKind: "thread",
-            aggregateId: command.threadId,
-            occurredAt: message.createdAt,
-            commandId: command.commandId,
-            metadata: { historyImport: true },
-          })),
+          ...base,
           type: "thread.message-sent",
           payload: {
             threadId: command.threadId,
@@ -1650,9 +1693,9 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           },
         });
       }
-      const settledAt = command.messages.reduce(
-        (latest, message) =>
-          compareDateTimeStrings(message.createdAt, latest) > 0 ? message.createdAt : latest,
+      const settledAt = entries.reduce(
+        (latest, entry) =>
+          compareDateTimeStrings(entry.createdAt, latest) > 0 ? entry.createdAt : latest,
         firstMessage.createdAt,
       );
       events.push({
