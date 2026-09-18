@@ -26,6 +26,7 @@ import {
   type AgentSessionProjectCandidate,
   type AgentSessionProjectGit,
   type AgentSessionScanResult,
+  type OrchestrationThreadActivityTone,
   type ProviderInstanceConfig,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
@@ -50,6 +51,13 @@ import { normalizeProjectPathForComparison } from "@t3tools/shared/path";
 import * as ServerConfig from "../config.ts";
 import * as ProjectionSnapshotQuery from "../orchestration/Services/ProjectionSnapshotQuery.ts";
 import { resolveCodexHomeLayout } from "../provider/Drivers/CodexHomeLayout.ts";
+import {
+  PI_MAX_TOOL_OUTPUT_CHARS,
+  piTitleForTool,
+  piToolData,
+  piToolItemType,
+  piTruncate,
+} from "../provider/pi/piToolPresentation.ts";
 import { expandHomePath } from "../pathExpansion.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import {
@@ -95,15 +103,25 @@ const MAX_IMPORT_BYTES = 4 * 1024 * 1024 * 1024;
 const MAX_IMPORT_TRANSCRIPTS = 100;
 const MAX_IMPORT_RECORDS = 100_000;
 
+const MAX_IMPORTED_ACTIVITIES = 1000;
+/** Matches the detail budget ProviderRuntimeIngestion applies to live tool activities. */
+const MAX_ACTIVITY_DETAIL_CHARS = 180;
+
 const TranscriptContentBlock = Schema.Struct({
   type: Schema.optional(Schema.String),
   text: Schema.optional(Schema.String),
+  id: Schema.optional(Schema.String),
+  name: Schema.optional(Schema.String),
+  arguments: Schema.optional(Schema.Unknown),
 });
 
 const TranscriptMessage = Schema.Struct({
   role: Schema.optional(Schema.String),
   content: Schema.optional(Schema.Union([Schema.String, Schema.Array(TranscriptContentBlock)])),
   model: Schema.optional(Schema.String),
+  toolCallId: Schema.optional(Schema.String),
+  toolName: Schema.optional(Schema.String),
+  isError: Schema.optional(Schema.Boolean),
 });
 
 const CodexTurnMetadata = Schema.Struct({
@@ -114,6 +132,10 @@ const TranscriptRecord = Schema.Struct({
   type: Schema.optional(Schema.String),
   timestamp: Schema.optional(Schema.String),
   cwd: Schema.optional(Schema.String),
+  id: Schema.optional(Schema.String),
+  parentId: Schema.optional(Schema.Union([Schema.String, Schema.Null])),
+  name: Schema.optional(Schema.String),
+  modelId: Schema.optional(Schema.String),
   sessionId: Schema.optional(Schema.String),
   aiTitle: Schema.optional(Schema.String),
   isSidechain: Schema.optional(Schema.Boolean),
@@ -157,6 +179,16 @@ export interface AgentSessionThreadMessage {
   readonly createdAt: string;
 }
 
+/** A completed tool call, shaped exactly like the activity a live provider run appends. */
+export interface AgentSessionThreadActivity {
+  readonly id: string;
+  readonly tone: OrchestrationThreadActivityTone;
+  readonly kind: string;
+  readonly summary: string;
+  readonly payload: unknown;
+  readonly createdAt: string;
+}
+
 export interface AgentSessionThread {
   readonly source: AgentSessionSource;
   readonly providerInstanceId: ProviderInstanceId;
@@ -166,6 +198,7 @@ export interface AgentSessionThread {
   readonly createdAt: string;
   readonly updatedAt: string;
   readonly messages: ReadonlyArray<AgentSessionThreadMessage>;
+  readonly activities: ReadonlyArray<AgentSessionThreadActivity>;
 }
 
 export type AgentSessionRecentThread =
@@ -295,10 +328,191 @@ export function parseAgentSessionTranscript(
   return parseAgentSessionRecords(input, records);
 }
 
+/**
+ * Pi entries form a tree through `parentId`; only the branch ending at the
+ * last written entry is live history. Mirrors pi's own `buildSessionPath`.
+ */
+function piActivePath(
+  records: ReadonlyArray<DecodedTranscriptRecord>,
+): ReadonlyArray<DecodedTranscriptRecord> {
+  const byId = new Map<string, DecodedTranscriptRecord>();
+  let leaf: DecodedTranscriptRecord | undefined;
+  for (const record of records) {
+    if (record.type === "session" || record.id === undefined) continue;
+    byId.set(record.id, record);
+    leaf = record;
+  }
+  const path: Array<DecodedTranscriptRecord> = [];
+  const visited = new Set<string>();
+  let current = leaf;
+  while (current !== undefined && current.id !== undefined && !visited.has(current.id)) {
+    visited.add(current.id);
+    path.push(current);
+    current = current.parentId ? byId.get(current.parentId) : undefined;
+  }
+  return path.reverse();
+}
+
+function piToolArguments(value: unknown): Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+}
+
+function piToolActivity(input: {
+  readonly toolCallId: string;
+  readonly toolName: string;
+  readonly args: Record<string, unknown>;
+  readonly status: "completed" | "failed";
+  readonly resultText: string | null;
+  readonly createdAt: string;
+}): AgentSessionThreadActivity {
+  const title = piTitleForTool(input.toolName);
+  const bounded =
+    input.resultText === null ? "" : piTruncate(input.resultText, PI_MAX_TOOL_OUTPUT_CHARS);
+  const detail =
+    bounded.length > MAX_ACTIVITY_DETAIL_CHARS
+      ? `${bounded.slice(0, MAX_ACTIVITY_DETAIL_CHARS - 3)}...`
+      : bounded;
+  return {
+    id: input.toolCallId,
+    tone: "tool",
+    kind: "tool.completed",
+    summary: title,
+    payload: {
+      itemType: piToolItemType(input.toolName),
+      toolCallId: input.toolCallId,
+      status: input.status,
+      title,
+      ...(detail ? { detail } : {}),
+      data: piToolData(input.toolName, input.args),
+    },
+    createdAt: input.createdAt,
+  };
+}
+
+function parsePiSessionRecords(
+  input: AgentSessionTranscriptMetadata,
+  records: ReadonlyArray<DecodedTranscriptRecord>,
+): AgentSessionThread | null {
+  const fallbackTimestamp = DateTime.formatIso(DateTime.makeUnsafe(input.lastActiveAtMs));
+  const header = records.find((record) => record.type === "session");
+  const providerSessionId =
+    header?.id?.trim() ||
+    input.fallbackSessionId.slice(input.fallbackSessionId.lastIndexOf("_") + 1);
+  if (providerSessionId.length === 0) return null;
+
+  let title: string | null = null;
+  let model: string | null = null;
+  const messages: Array<AgentSessionThreadMessage> = [];
+  let firstUserMessage: AgentSessionThreadMessage | undefined;
+  const activities: Array<AgentSessionThreadActivity> = [];
+  const pendingTools = new Map<
+    string,
+    {
+      readonly toolName: string;
+      readonly args: Record<string, unknown>;
+      readonly createdAt: string;
+    }
+  >();
+
+  const retainMessage = (message: AgentSessionThreadMessage) => {
+    if (firstUserMessage === undefined && message.role === "user") firstUserMessage = message;
+    messages.push(message);
+    if (messages.length > MAX_IMPORTED_MESSAGES) messages.shift();
+  };
+
+  for (const record of piActivePath(records)) {
+    const createdAt = normalizeTimestamp(record.timestamp, fallbackTimestamp);
+    if (record.type === "session_info") {
+      if (record.name?.trim()) title = record.name.trim();
+      continue;
+    }
+    if (record.type === "model_change") {
+      if (record.modelId?.trim()) model = record.modelId.trim();
+      continue;
+    }
+    if (record.type !== "message" || record.message === undefined) continue;
+    const message = record.message;
+
+    if (message.role === "user") {
+      const text = extractText(message.content);
+      if (text.length > 0) retainMessage({ role: "user", text, createdAt });
+      continue;
+    }
+    if (message.role === "assistant") {
+      if (message.model?.trim()) model = message.model.trim();
+      const text = extractText(message.content);
+      if (text.length > 0) retainMessage({ role: "assistant", text, createdAt });
+      if (typeof message.content === "string") continue;
+      for (const block of message.content ?? []) {
+        if (block.type !== "toolCall" || !block.id) continue;
+        pendingTools.set(block.id, {
+          toolName: block.name ?? "tool",
+          args: piToolArguments(block.arguments),
+          createdAt,
+        });
+      }
+      continue;
+    }
+    if (message.role === "toolResult" && message.toolCallId) {
+      const pending = pendingTools.get(message.toolCallId);
+      if (pending === undefined) continue;
+      pendingTools.delete(message.toolCallId);
+      activities.push(
+        piToolActivity({
+          toolCallId: message.toolCallId,
+          toolName: message.toolName ?? pending.toolName,
+          args: pending.args,
+          status: message.isError === true ? "failed" : "completed",
+          resultText: extractText(message.content),
+          createdAt,
+        }),
+      );
+    }
+  }
+  for (const [toolCallId, pending] of pendingTools) {
+    activities.push(
+      piToolActivity({
+        toolCallId,
+        toolName: pending.toolName,
+        args: pending.args,
+        status: "failed",
+        resultText: null,
+        createdAt: pending.createdAt,
+      }),
+    );
+  }
+
+  if (firstUserMessage === undefined) return null;
+  const retainedMessages = messages.includes(firstUserMessage)
+    ? messages
+    : [firstUserMessage, ...messages.slice(-(MAX_IMPORTED_MESSAGES - 1))];
+  const windowStart = retainedMessages[0]?.createdAt ?? fallbackTimestamp;
+  const retainedActivities = activities
+    .filter((activity) => activity.createdAt >= windowStart)
+    .sort((left, right) => left.createdAt.localeCompare(right.createdAt))
+    .slice(-MAX_IMPORTED_ACTIVITIES);
+  const derivedTitle = firstUserMessage.text.split("\n")[0]?.slice(0, 100).trim();
+
+  return {
+    source: input.source,
+    providerInstanceId: input.providerInstanceId,
+    providerSessionId,
+    title: title ?? (derivedTitle && derivedTitle.length > 0 ? derivedTitle : "Imported thread"),
+    model,
+    createdAt: windowStart,
+    updatedAt: fallbackTimestamp,
+    messages: retainedMessages,
+    activities: retainedActivities,
+  };
+}
+
 function parseAgentSessionRecords(
   input: AgentSessionTranscriptMetadata,
   records: ReadonlyArray<DecodedTranscriptRecord>,
 ): AgentSessionThread | null {
+  if (input.source === "pi") return parsePiSessionRecords(input, records);
   const fallbackTimestamp = DateTime.formatIso(DateTime.makeUnsafe(input.lastActiveAtMs));
   // Claude filenames are session IDs. Codex rollout filenames include extra
   // timestamp text, so only transcript metadata can provide a resumable ID.
@@ -503,6 +717,7 @@ function parseAgentSessionRecords(
     createdAt: retainedMessages[0]?.createdAt ?? fallbackTimestamp,
     updatedAt: fallbackTimestamp,
     messages: retainedMessages,
+    activities: [],
   };
 }
 
@@ -516,6 +731,10 @@ function shouldRetainDecodedRecord(
   record: DecodedTranscriptRecord,
 ): boolean {
   if (extractDecodedCwd(record) !== null) return true;
+  // Every pi entry is a tree node; projection already strips the fields the
+  // import does not select, so keeping the skeleton is cheap and lets the
+  // path walk cross entries we otherwise ignore.
+  if (source === "pi") return record.id !== undefined;
   if (source === "claudeAgent") {
     return (
       record.type === "user" ||
@@ -973,6 +1192,71 @@ export const make = Effect.gen(function* () {
     },
   );
 
+  /**
+   * Pi's agent directory follows the CLI's precedence: the instance's
+   * `PI_CODING_AGENT_DIR`, then the host environment's, then `~/.pi/agent`.
+   */
+  const resolvePiAgentDir = (environmentHome?: string): string => {
+    const fromEnvironment = environmentHome?.trim() ?? "";
+    if (fromEnvironment.length > 0) {
+      return path.resolve(expandHomePath(fromEnvironment));
+    }
+    return path.join(NodeOS.homedir(), ".pi", "agent");
+  };
+
+  // Pi stores sessions under `<agentDir>/sessions/<encoded-cwd>/*.jsonl`. The
+  // directory name is lossy, so the header record supplies the real cwd.
+  const discoverPiTranscripts = Effect.fn("AgentSessionScanner.discoverPiTranscripts")(function* (
+    homePath: string,
+    providerInstanceId: ProviderInstanceId,
+    operationBudget: number,
+  ) {
+    const sessionsDir = path.join(homePath, "sessions");
+    let operationsRemaining = operationBudget;
+    let truncated = false;
+    const readDirectory = (directory: string) => {
+      if (operationsRemaining <= 0) {
+        truncated = true;
+        return Effect.succeed<ReadonlyArray<string>>([]);
+      }
+      operationsRemaining -= 1;
+      return listDirectory(directory);
+    };
+    const transcripts: Array<TranscriptCandidate> = [];
+
+    for (const cwdDirectory of yield* readDirectory(sessionsDir)) {
+      if (operationsRemaining <= 0) {
+        truncated = true;
+        break;
+      }
+      const directory = path.join(sessionsDir, cwdDirectory);
+      for (const entry of yield* readDirectory(directory)) {
+        if (!entry.endsWith(".jsonl")) continue;
+        if (operationsRemaining <= 0) {
+          truncated = true;
+          break;
+        }
+        const filePath = path.join(directory, entry);
+        operationsRemaining -= 1;
+        const stats = yield* statOption(filePath);
+        if (
+          Option.isNone(stats) ||
+          stats.value.type !== "File" ||
+          Option.isNone(stats.value.mtime)
+        ) {
+          continue;
+        }
+        transcripts.push({
+          filePath,
+          mtimeMs: stats.value.mtime.value.getTime(),
+          providerInstanceId,
+          size: Number(stats.value.size),
+        });
+      }
+    }
+    return { transcripts, truncated };
+  });
+
   const discoverCodexTranscripts = Effect.fn("AgentSessionScanner.discoverCodexTranscripts")(
     function* (homePath: string, providerInstanceId: ProviderInstanceId, operationBudget: number) {
       const sessionsDir = path.join(homePath, "sessions");
@@ -1072,14 +1356,17 @@ export const make = Effect.gen(function* () {
       }
     }
 
-    return Array.from(byOwnerAndCwd.values(), (group): RawCandidate => ({
-      cwd: group.cwd,
-      source,
-      providerInstanceId: group.providerInstanceId,
-      threadCount: group.transcripts.length,
-      lastActiveAtMs: group.lastActiveAtMs,
-      transcripts: group.transcripts,
-    }));
+    return Array.from(
+      byOwnerAndCwd.values(),
+      (group): RawCandidate => ({
+        cwd: group.cwd,
+        source,
+        providerInstanceId: group.providerInstanceId,
+        threadCount: group.transcripts.length,
+        lastActiveAtMs: group.lastActiveAtMs,
+        transcripts: group.transcripts,
+      }),
+    );
   });
 
   const collectCandidates = Effect.fn("AgentSessionScanner.collectCandidates")(function* () {
@@ -1090,7 +1377,7 @@ export const make = Effect.gen(function* () {
     const raw: Array<RawCandidate> = [];
     let truncated = false;
 
-    for (const source of ["claudeAgent", "codex"] as const) {
+    for (const source of ["claudeAgent", "codex", "pi"] as const) {
       const instances: Array<{
         readonly instanceId: ProviderInstanceId;
         readonly config: ProviderInstanceConfig;
@@ -1102,7 +1389,8 @@ export const make = Effect.gen(function* () {
           instanceId: ProviderInstanceId.make(instanceId),
           config,
         }));
-      if (!Object.hasOwn(settings.providerInstances, source)) {
+      // Pi has no legacy `providers.<kind>` slot; it exists only as an instance.
+      if (source !== "pi" && !Object.hasOwn(settings.providerInstances, source)) {
         const legacyInstance = {
           instanceId: ProviderInstanceId.make(source),
           config: {
@@ -1125,13 +1413,20 @@ export const make = Effect.gen(function* () {
       const homes: Array<{ homePath: string; providerInstanceId: ProviderInstanceId }> = [];
       const seenHomes = new Set<string>();
       for (const { instanceId, config: instance } of instances) {
-        const homeVariable = source === "claudeAgent" ? "CLAUDE_CONFIG_DIR" : "CODEX_HOME";
+        const homeVariable =
+          source === "claudeAgent"
+            ? "CLAUDE_CONFIG_DIR"
+            : source === "codex"
+              ? "CODEX_HOME"
+              : "PI_CODING_AGENT_DIR";
         const environmentHome =
           instance.environment?.findLast((variable) => variable.name === homeVariable)?.value ??
           hostEnvironment[homeVariable];
 
         let homePath: string;
-        if (source === "claudeAgent") {
+        if (source === "pi") {
+          homePath = resolvePiAgentDir(environmentHome);
+        } else if (source === "claudeAgent") {
           const config = decodeClaudeSettings(instance.config ?? {});
           if (Option.isNone(config)) continue;
           homePath = resolveClaudeConfigDir(config.value.homePath, environmentHome);
@@ -1169,7 +1464,9 @@ export const make = Effect.gen(function* () {
         }
         const discovered = yield* source === "claudeAgent"
           ? discoverClaudeTranscripts(home.homePath, home.providerInstanceId, operationBudget)
-          : discoverCodexTranscripts(home.homePath, home.providerInstanceId, operationBudget);
+          : source === "codex"
+            ? discoverCodexTranscripts(home.homePath, home.providerInstanceId, operationBudget)
+            : discoverPiTranscripts(home.homePath, home.providerInstanceId, operationBudget);
         truncated ||= discovered.truncated;
         transcriptCandidates.push(...discovered.transcripts);
       }
