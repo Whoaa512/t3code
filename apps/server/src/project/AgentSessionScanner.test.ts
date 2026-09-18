@@ -176,6 +176,116 @@ function makeRecordLimitTranscript(cwd: string, overflow: boolean): string {
     : records;
 }
 
+/**
+ * Pi session fixture: header, a linear path of entries, and one abandoned
+ * branch. The live path is whatever chain ends at the last entry.
+ */
+const PI_SESSION_ID = "5c2b7d0e-1f3a-4b6c-9d8e-0a1b2c3d4e5f";
+function makePiTranscript(cwd: string): string {
+  const entry = (record: Record<string, unknown>) => encodeTranscriptRecord(record);
+  return (
+    [
+      entry({
+        type: "session",
+        version: 3,
+        id: PI_SESSION_ID,
+        timestamp: "2026-08-24T10:00:00.000Z",
+        cwd,
+      }),
+      entry({
+        type: "model_change",
+        id: "m1",
+        parentId: null,
+        timestamp: "2026-08-24T10:00:00.100Z",
+        provider: "anthropic",
+        modelId: "claude-opus-4-1",
+      }),
+      entry({
+        type: "thinking_level_change",
+        id: "t1",
+        parentId: "m1",
+        timestamp: "2026-08-24T10:00:00.200Z",
+        thinkingLevel: "medium",
+      }),
+      entry({
+        type: "message",
+        id: "u1",
+        parentId: "t1",
+        timestamp: "2026-08-24T10:00:01.000Z",
+        message: { role: "user", content: [{ type: "text", text: "List the files" }] },
+      }),
+      entry({
+        type: "message",
+        id: "a1",
+        parentId: "u1",
+        timestamp: "2026-08-24T10:00:02.000Z",
+        message: {
+          role: "assistant",
+          model: "claude-opus-4-1",
+          content: [
+            { type: "thinking", thinking: "hidden reasoning" },
+            { type: "text", text: "Let me look." },
+            { type: "toolCall", id: "call-ls", name: "bash", arguments: { command: "ls" } },
+            { type: "toolCall", id: "call-lost", name: "read", arguments: { path: "/x" } },
+          ],
+        },
+      }),
+      entry({
+        type: "message",
+        id: "r1",
+        parentId: "a1",
+        timestamp: "2026-08-24T10:00:03.000Z",
+        message: {
+          role: "toolResult",
+          toolCallId: "call-ls",
+          toolName: "bash",
+          content: [{ type: "text", text: "a.ts\nb.ts" }],
+        },
+      }),
+      entry({
+        type: "message",
+        id: "a2-abandoned",
+        parentId: "r1",
+        timestamp: "2026-08-24T10:00:04.000Z",
+        message: { role: "assistant", content: [{ type: "text", text: "Abandoned branch" }] },
+      }),
+      entry({
+        type: "message",
+        id: "a2",
+        parentId: "r1",
+        timestamp: "2026-08-24T10:00:05.000Z",
+        message: {
+          role: "assistant",
+          content: [
+            { type: "text", text: "Two files." },
+            { type: "toolCall", id: "call-fail", name: "bash", arguments: { command: "false" } },
+          ],
+        },
+      }),
+      entry({
+        type: "message",
+        id: "r2",
+        parentId: "a2",
+        timestamp: "2026-08-24T10:00:06.000Z",
+        message: {
+          role: "toolResult",
+          toolCallId: "call-fail",
+          toolName: "bash",
+          isError: true,
+          content: [{ type: "text", text: "exit 1" }],
+        },
+      }),
+      entry({
+        type: "session_info",
+        id: "s1",
+        parentId: "r2",
+        timestamp: "2026-08-24T10:00:07.000Z",
+        name: "Listing files",
+      }),
+    ].join("\n") + "\n"
+  );
+}
+
 it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
   describe("scan", () => {
     it.effect("reads Claude project cwds from transcripts, newest first", () =>
@@ -705,6 +815,43 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
         expect(result.candidates.map((candidate) => candidate.path)).toEqual([
           codexWorkspace,
           claudeWorkspace,
+        ]);
+      }),
+    );
+
+    it.effect("discovers pi sessions through the instance PI_CODING_AGENT_DIR", () =>
+      Effect.gen(function* () {
+        const path = yield* Path.Path;
+        const claudeHomePath = yield* makeTempDir("t3code-claude-home-");
+        const codexHomePath = yield* makeTempDir("t3code-codex-home-");
+        const piAgentDir = yield* makeTempDir("t3code-pi-agent-");
+        const workspace = yield* makeTempDir("t3code-pi-workspace-");
+
+        yield* writeTranscript({
+          filePath: path.join(
+            piAgentDir,
+            "sessions",
+            "--encoded-cwd--",
+            `2026-08-24T10-00-00-000Z_${PI_SESSION_ID}.jsonl`,
+          ),
+          contents: makePiTranscript(workspace),
+          mtimeMs: Date.parse("2026-08-24T10:00:07.000Z"),
+        });
+
+        const result = yield* runScan({
+          claudeHomePath,
+          codexHomePath,
+          providerInstances: {
+            [ProviderInstanceId.make("pi")]: {
+              driver: ProviderDriverKind.make("pi"),
+              environment: [{ name: "PI_CODING_AGENT_DIR", value: piAgentDir, sensitive: false }],
+              config: {},
+            },
+          },
+        });
+
+        expect(result.candidates).toMatchObject([
+          { path: workspace, sources: ["pi"], threadCount: 1 },
         ]);
       }),
     );
@@ -1371,6 +1518,57 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
   });
 
   describe("recentThreads", () => {
+    it.effect("reads pi history with tool activities through the bounded reader", () =>
+      Effect.gen(function* () {
+        const path = yield* Path.Path;
+        const nowMs = Date.parse("2026-08-24T12:00:00.000Z");
+        yield* TestClock.setTime(nowMs);
+        const claudeHomePath = yield* makeTempDir("t3code-claude-home-");
+        const codexHomePath = yield* makeTempDir("t3code-codex-home-");
+        const piAgentDir = yield* makeTempDir("t3code-pi-agent-");
+        const workspace = yield* makeTempDir("t3code-pi-workspace-");
+
+        yield* writeTranscript({
+          filePath: path.join(piAgentDir, "sessions", "--encoded-cwd--", "session.jsonl"),
+          contents: makePiTranscript(workspace),
+          mtimeMs: Date.parse("2026-08-24T10:00:07.000Z"),
+        });
+
+        const threads = yield* runRecentThreads({
+          claudeHomePath,
+          codexHomePath,
+          workspaceRoot: workspace,
+          providerInstances: {
+            [ProviderInstanceId.make("pi")]: {
+              driver: ProviderDriverKind.make("pi"),
+              environment: [{ name: "PI_CODING_AGENT_DIR", value: piAgentDir, sensitive: false }],
+              config: {},
+            },
+          },
+        });
+
+        expect(threads).toHaveLength(1);
+        expect(threads[0]).toMatchObject({
+          source: "pi",
+          providerSessionId: PI_SESSION_ID,
+          title: "Listing files",
+          model: "claude-opus-4-1",
+        });
+        expect(threads[0]?.messages.map((message) => message.text)).toEqual([
+          "List the files",
+          "Let me look.",
+          "Two files.",
+        ]);
+        expect(threads[0]?.activities.map((activity) => activity.id)).toEqual([
+          "call-lost",
+          "call-ls",
+          "call-fail",
+        ]);
+        expect(threads[0]?.activities[1]?.payload).toMatchObject({
+          data: { toolName: "bash", item: { input: { command: "ls" } } },
+        });
+      }),
+    );
     it.effect.each([false, true])(
       "counts terminal newlines correctly with record overflow=%s",
       (overflow) =>
@@ -2608,6 +2806,99 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
 });
 
 describe("parseAgentSessionTranscript", () => {
+  it("parses the live pi path into messages and tool activities", () => {
+    const thread = AgentSessionScanner.parseAgentSessionTranscript({
+      contents: makePiTranscript("/project"),
+      source: "pi",
+      providerInstanceId: ProviderInstanceId.make("pi"),
+      fallbackSessionId: "2026-08-24T10-00-00-000Z_fallback-id",
+      lastActiveAtMs: Date.parse("2026-08-24T12:00:00.000Z"),
+    });
+
+    expect(thread).toMatchObject({
+      source: "pi",
+      providerSessionId: PI_SESSION_ID,
+      title: "Listing files",
+      model: "claude-opus-4-1",
+      createdAt: "2026-08-24T10:00:01.000Z",
+    });
+    expect(thread?.messages).toEqual([
+      { role: "user", text: "List the files", createdAt: "2026-08-24T10:00:01.000Z" },
+      { role: "assistant", text: "Let me look.", createdAt: "2026-08-24T10:00:02.000Z" },
+      { role: "assistant", text: "Two files.", createdAt: "2026-08-24T10:00:05.000Z" },
+    ]);
+    expect(thread?.activities).toEqual([
+      {
+        id: "call-lost",
+        tone: "tool",
+        kind: "tool.completed",
+        summary: "Read file",
+        payload: {
+          itemType: "dynamic_tool_call",
+          toolCallId: "call-lost",
+          status: "failed",
+          title: "Read file",
+          data: { toolName: "read", item: { input: { path: "/x" } } },
+        },
+        createdAt: "2026-08-24T10:00:02.000Z",
+      },
+      {
+        id: "call-ls",
+        tone: "tool",
+        kind: "tool.completed",
+        summary: "Command run",
+        payload: {
+          itemType: "command_execution",
+          toolCallId: "call-ls",
+          status: "completed",
+          title: "Command run",
+          detail: "a.ts\nb.ts",
+          data: { toolName: "bash", item: { input: { command: "ls" } } },
+        },
+        createdAt: "2026-08-24T10:00:03.000Z",
+      },
+      {
+        id: "call-fail",
+        tone: "tool",
+        kind: "tool.completed",
+        summary: "Command run",
+        payload: {
+          itemType: "command_execution",
+          toolCallId: "call-fail",
+          status: "failed",
+          title: "Command run",
+          detail: "exit 1",
+          data: { toolName: "bash", item: { input: { command: "false" } } },
+        },
+        createdAt: "2026-08-24T10:00:06.000Z",
+      },
+    ]);
+  });
+
+  it("falls back to the filename uuid and first prompt when a pi header is missing", () => {
+    const thread = AgentSessionScanner.parseAgentSessionTranscript({
+      contents: [
+        encodeTranscriptRecord({
+          type: "message",
+          id: "u1",
+          parentId: null,
+          timestamp: "2026-08-24T10:00:01.000Z",
+          message: { role: "user", content: "Plain string prompt\nsecond line" },
+        }),
+      ].join("\n"),
+      source: "pi",
+      providerInstanceId: ProviderInstanceId.make("pi"),
+      fallbackSessionId: "2026-08-24T10-00-00-000Z_fallback-uuid",
+      lastActiveAtMs: Date.parse("2026-08-24T12:00:00.000Z"),
+    });
+
+    expect(thread).toMatchObject({
+      providerSessionId: "fallback-uuid",
+      title: "Plain string prompt",
+      model: null,
+      activities: [],
+    });
+  });
   it.each([false, true])(
     "handles the exact record limit and an interior blank overflow=%s",
     (overflow) => {

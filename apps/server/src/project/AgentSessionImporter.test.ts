@@ -287,6 +287,103 @@ it.layer(NodeServices.layer)("AgentSessionImporter", (it) => {
       }),
     );
 
+    it.effect("imports pi threads with a session-file cursor and tool activities", () =>
+      Effect.gen(function* () {
+        const commands: Array<OrchestrationCommand> = [];
+        const bindings: Array<ProviderSessionDirectory.ProviderRuntimeBinding> = [];
+        const activity = {
+          id: "call-1",
+          tone: "tool" as const,
+          kind: "tool.completed",
+          summary: "Command run",
+          payload: { itemType: "command_execution", toolCallId: "call-1", status: "completed" },
+          createdAt: "2026-08-24T10:00:30.000Z",
+        };
+        const piThread: AgentSessionScanner.AgentSessionThread = {
+          ...makeThread("codex"),
+          source: "pi",
+          providerInstanceId: ProviderInstanceId.make("pi"),
+          providerSessionId: "pi-session",
+          model: "claude-opus-4-1",
+          activities: [activity],
+        };
+        const ownedThread: AgentSessionScanner.AgentSessionThread = {
+          ...piThread,
+          providerSessionId: "pi-owned-session",
+        };
+        const scanner = AgentSessionScanner.AgentSessionScanner.of({
+          scan: Effect.die("unused"),
+          recentThreads: () =>
+            Stream.make(makeThreadOutcome(piThread), makeThreadOutcome(ownedThread)),
+        });
+        const engine = OrchestrationEngine.OrchestrationEngineService.of({
+          dispatch: (command) => Effect.sync(() => ({ sequence: commands.push(command) })),
+          readEvents: () => Stream.empty,
+          readThreadEvents: () => Stream.empty,
+          getThreadReplayStats: () => Effect.die("unused"),
+          streamDomainEvents: Stream.empty,
+          subscribeDomainEvents: Effect.succeed(Stream.empty),
+          latestSequence: Effect.succeed(0),
+        });
+        const directory = ProviderSessionDirectory.ProviderSessionDirectory.of({
+          upsert: (binding) => Effect.sync(() => void bindings.push(binding)),
+          getProvider: () => Effect.die("unused"),
+          recordImportedTranscript: () => Effect.void,
+          getBinding: () => Effect.succeed(Option.none()),
+          listThreadIds: () => Effect.die("unused"),
+          listBindings: () =>
+            Effect.succeed([
+              {
+                threadId: ThreadId.make("live-pi-thread"),
+                provider: ProviderDriverKind.make("pi"),
+                providerInstanceId: ProviderInstanceId.make("pi"),
+                status: "stopped",
+                runtimeMode: "full-access",
+                resumeCursor: { schemaVersion: 1, sessionId: "pi-owned-session" },
+                lastSeenAt: "2026-08-24T10:00:00.000Z",
+              },
+            ]),
+        });
+
+        const result = yield* runImport({
+          scanner,
+          engine,
+          directory,
+          snapshots: makeSnapshotsLayer({ project: makeProject() }),
+        });
+
+        expect(result).toEqual({ importedCount: 1, skippedCount: 1 });
+        expect(bindings).toMatchObject([
+          {
+            provider: "pi",
+            providerInstanceId: "pi",
+            resumeCursor: {
+              schemaVersion: 1,
+              sessionId: "pi-session",
+              sessionFile: "/tmp/transcripts/pi/pi-session.jsonl",
+            },
+          },
+        ]);
+        expect(commands).toMatchObject([
+          { type: "thread.create", modelSelection: { instanceId: "pi", model: "claude-opus-4-1" } },
+          {
+            type: "thread.history.import",
+            threadId: "import:pi:pi-session",
+            activities: [
+              {
+                activityId: "import:pi:pi-session:activity:000000",
+                tone: "tool",
+                kind: "tool.completed",
+                summary: "Command run",
+                payload: activity.payload,
+                createdAt: activity.createdAt,
+              },
+            ],
+          },
+        ]);
+      }),
+    );
+
     it.effect("rejects a changed project root before scanning or writing", () =>
       Effect.gen(function* () {
         const recentThreads = vi.fn(() => Stream.empty);
