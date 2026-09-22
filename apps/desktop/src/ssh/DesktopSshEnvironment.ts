@@ -18,6 +18,7 @@ import {
 } from "@t3tools/ssh/errors";
 import * as SshTunnel from "@t3tools/ssh/tunnel";
 import * as Context from "effect/Context";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -25,7 +26,16 @@ import * as Path from "effect/Path";
 import * as HttpClient from "effect/unstable/http/HttpClient";
 import * as ChildProcessSpawner from "effect/unstable/process/ChildProcessSpawner";
 
+import { ElectronPowerMonitor } from "../electron/ElectronPowerMonitor.ts";
 import * as DesktopSshPasswordPrompts from "./DesktopSshPasswordPrompts.ts";
+
+/**
+ * Matches walking away from an SSH terminal: after this much system idle time,
+ * AirDev workspace tunnels are dropped so yak stops extending the workspace and
+ * its own inactivity pause can kick in.
+ */
+const AIRDEV_IDLE_SECONDS = 15 * 60;
+const AIRDEV_IDLE_POLL = Duration.minutes(1);
 
 export type DesktopSshEnvironmentRuntimeServices =
   | ChildProcessSpawner.ChildProcessSpawner
@@ -132,8 +142,15 @@ const makePasswordPrompt = (
 export const make = Effect.gen(function* () {
   const manager = yield* SshTunnel.SshEnvironmentManager;
   const prompts = yield* DesktopSshPasswordPrompts.DesktopSshPasswordPrompts;
+  const powerMonitor = yield* ElectronPowerMonitor;
   const runtimeContext = yield* Effect.context<DesktopSshEnvironmentRuntimeServices>();
   const passwordPrompt = SshAuth.SshPasswordPrompt.of(makePasswordPrompt(prompts));
+
+  yield* Effect.gen(function* () {
+    if ((yield* powerMonitor.getSystemIdleTime) >= AIRDEV_IDLE_SECONDS) {
+      yield* manager.suspendIdleAirdevTunnels;
+    }
+  }).pipe(Effect.delay(AIRDEV_IDLE_POLL), Effect.forever, Effect.forkScoped);
 
   return DesktopSshEnvironment.of({
     discoverHosts: (input) =>
@@ -165,16 +182,23 @@ export const make = Effect.gen(function* () {
   });
 });
 
-export const layer = (options: DesktopSshEnvironmentLayerOptions = {}) =>
-  Layer.effect(DesktopSshEnvironment, make).pipe(
-    Layer.provide(
-      SshTunnel.SshEnvironmentManager.layer({
+const managerLayer = (options: DesktopSshEnvironmentLayerOptions) =>
+  Layer.unwrap(
+    Effect.gen(function* () {
+      const powerMonitor = yield* ElectronPowerMonitor;
+      return SshTunnel.SshEnvironmentManager.layer({
         ...(options.resolveCliPackageSpec === undefined
           ? {}
           : { resolveCliPackageSpec: options.resolveCliPackageSpec }),
         ...(options.resolveCliRunner === undefined
           ? {}
           : { resolveCliRunner: options.resolveCliRunner }),
-      }),
-    ),
+        isUserIdle: powerMonitor.getSystemIdleTime.pipe(
+          Effect.map((seconds) => seconds >= AIRDEV_IDLE_SECONDS),
+        ),
+      });
+    }),
   );
+
+export const layer = (options: DesktopSshEnvironmentLayerOptions = {}) =>
+  Layer.effect(DesktopSshEnvironment, make).pipe(Layer.provide(managerLayer(options)));

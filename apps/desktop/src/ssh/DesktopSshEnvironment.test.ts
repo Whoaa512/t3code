@@ -8,6 +8,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 
+import * as ElectronPowerMonitor from "../electron/ElectronPowerMonitor.ts";
 import * as DesktopSshEnvironment from "./DesktopSshEnvironment.ts";
 import * as DesktopSshPasswordPrompts from "./DesktopSshPasswordPrompts.ts";
 
@@ -120,6 +121,20 @@ describe("sshEnvironment", () => {
               request: () => Effect.die("unexpected password prompt request"),
               resolve: () => Effect.die("unexpected password prompt resolution"),
             }),
+          ),
+          Layer.provideMerge(
+            Layer.succeed(
+              ElectronPowerMonitor.ElectronPowerMonitor,
+              ElectronPowerMonitor.ElectronPowerMonitor.of({
+                isOnBatteryPower: Effect.succeed(false),
+                getSystemIdleTime: Effect.succeed(0),
+                getSystemIdleState: () => Effect.succeed("active"),
+                getCurrentThermalState: Effect.succeed("nominal"),
+                onSimpleEvent: () => Effect.void,
+                onThermalStateChange: () => Effect.void,
+                onSpeedLimitChange: () => Effect.void,
+              }),
+            ),
           ),
           Layer.provideMerge(NodeServices.layer),
           Layer.provideMerge(NodeHttpClient.layerUndici),
